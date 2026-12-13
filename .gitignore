@@ -7,3 +7,6 @@ bin/
 /target/
 **/target/
 /dist/
+
+# Local Graphify index
+graphify-out/
