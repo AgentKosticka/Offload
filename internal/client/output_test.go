@@ -343,10 +343,10 @@ func TestFetchSummary(t *testing.T) {
 func TestArgumentHelp(t *testing.T) {
 	fakeServer(t)
 	for _, tc := range []struct{ args, want string }{
-		{"extension", "install [NAME[@VERSION]]"},
+		{"extension", "install [NAME[@VERSION|latest]]"},
 		{"extension delete lab", "remove NAME"},
 		{"unknown-action", "offload [options]"},
-		{"extension install sample@invalid", "NAME[@VERSION]"},
+		{"extension install sample@invalid", "semantic version"},
 		{"extension bind demo latest", "IMMUTABLE_IMAGE"},
 		{"server add lab user@host/path", "add NAME USER@HOST"},
 		{"extension new owner/pkg/path", "[PUBLISHER/]NAME"},
@@ -363,6 +363,9 @@ func TestArgumentHelp(t *testing.T) {
 		if code != 2 || err == nil || out != "" || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "\x1b") {
 			t.Errorf("%s => %d %q %v", tc.args, code, out, err)
 		}
+	}
+	if err := validateSource("sample@latest"); err != nil {
+		t.Fatal("latest channel rejected:", err)
 	}
 	if _, out, _, err := capture(t, "server", "list"); err != nil || !strings.Contains(out, "lab") {
 		t.Fatal("invalid removal had side effects", out, err)

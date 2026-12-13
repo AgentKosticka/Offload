@@ -53,7 +53,7 @@ offload extension publish --dry-run
 offload extension publish --submit
 ```
 
-The preview validates fixtures and builds the package offline. Publishing generates a signing key on first use, creates a signed GitHub release from the manifest version and prints the install command. Back up `~/.config/offload/publisher.key` privately (or your configured Offload home). Omit `--submit` for direct GitHub distribution only. With `--submit` the CLI also opens an index pull request for review. Retry with identical assets to finish a submission. Bump the version for changes.
+The preview validates fixtures and builds the package offline. Publishing generates a signing key on first use, creates a signed GitHub release from the manifest version and prints the install command. Back up `~/.config/offload/publisher.key` privately (or your configured Offload home). Omit `--submit` for direct GitHub distribution only. With `--submit` the CLI also opens an index pull request for review, including the repository pointer used to discover its newest release. Retry with identical assets to finish a submission. Bump the version for changes.
 
 ## Manual publishing
 

@@ -14,12 +14,15 @@ import (
 	"github.com/Masterminds/semver/v3"
 	"io"
 	"net/http"
+	"net/url"
 	"offload.dev/offload/internal/model"
 	"offload.dev/offload/internal/workspace"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,20 +32,41 @@ const sizeLimit = 24 << 20
 var IndexKey string
 var IndexURL = "https://raw.githubusercontent.com/AgentKosticka/offload-index/main/index.json"
 
-type Entry struct{ Name, ID, Version, Description, URL, SHA256, Key, Signature string }
+type Entry struct {
+	Name, ID, Version, Description, URL, SHA256, Key, Signature string
+	Repository                                                  string `json:",omitempty"`
+	Unverified                                                  bool   `json:"-"`
+	Latest                                                      bool   `json:"-"`
+	LatestIsNewer                                               bool   `json:"-"`
+	LatestVersion                                               string `json:"-"`
+	VerifiedVersion                                             string `json:"-"`
+	LatestError                                                 string `json:"-"`
+	SignatureURL                                                string `json:"-"`
+	PublisherURL                                                string `json:"-"`
+}
 type Record struct {
 	Source, Path, Version, Digest string
+	Repository                    string `json:",omitempty"`
 	Dev                           bool
 	Permissions                   Permissions
 	Images                        []string
 }
 type Store struct {
 	Dir, Index, Key string
+	GitHubAPI       string
+	GitHubDownloads string
 	Approve         func(string) bool
 	InstallPrompt   func(id string, record Record) string
+	fetch           func(context.Context, string) ([]byte, error)
 }
 
 func (s Store) file(name string) string { return filepath.Join(s.Dir, "extensions", name+".json") }
+func (s Store) get(ctx context.Context, source string) ([]byte, error) {
+	if s.fetch != nil {
+		return s.fetch(ctx, source)
+	}
+	return loadContext(ctx, source)
+}
 func (s Store) List() []string {
 	files, _ := os.ReadDir(filepath.Join(s.Dir, "extensions"))
 	var names []string
@@ -294,11 +318,11 @@ func (s Store) CatalogContext(ctx context.Context) (Releases, error) {
 	if src == "" {
 		return nil, errors.New("no signed index configured, use a direct package or configure index")
 	}
-	b, e := loadContext(ctx, src)
+	b, e := s.get(ctx, src)
 	if e != nil {
 		return nil, e
 	}
-	sig, e := loadContext(ctx, src+".sig")
+	sig, e := s.get(ctx, src+".sig")
 	if e != nil {
 		return nil, e
 	}
@@ -310,6 +334,7 @@ func (s Store) CatalogContext(ctx context.Context) (Releases, error) {
 		return nil, e
 	}
 	seen := map[string]bool{}
+	repositories := map[string]string{}
 	for _, it := range entries {
 		k := it.Name + "@" + it.Version
 		if !model.Name.MatchString(it.Name) || seen[k] || len(it.SHA256) != 64 {
@@ -318,12 +343,203 @@ func (s Store) CatalogContext(ctx context.Context) (Releases, error) {
 		if _, e = semver.StrictNewVersion(it.Version); e != nil {
 			return nil, e
 		}
+		if repo, ok := repositories[it.Name]; ok && repo != it.Repository {
+			return nil, errors.New("extension repository changed in index")
+		}
+		repositories[it.Name] = it.Repository
+		if it.Repository != "" && (!githubRepository.MatchString(it.Repository) || strings.Contains(it.Repository, "..") || !validReleaseAsset(it.URL, "https://github.com", it.Repository, "v"+it.Version, "extension.offload")) {
+			return nil, errors.New("invalid extension repository or release URL")
+		}
 		seen[k] = true
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
 		return semver.MustParse(entries[i].Version).GreaterThan(semver.MustParse(entries[j].Version))
 	})
-	return entries, nil
+	latestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.withRepositoryLatest(latestCtx, entries), nil
+}
+
+var githubRepository = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+type githubRelease struct {
+	TagName string `json:"tag_name"`
+	Draft   bool   `json:"draft"`
+	Assets  []struct {
+		Name string `json:"name"`
+		URL  string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+func validReleaseAsset(raw, base, repo, tag, asset string) bool {
+	u, err := url.Parse(raw)
+	trustedBase, baseErr := url.Parse(base)
+	return err == nil && baseErr == nil && u.Scheme == "https" && u.Scheme == trustedBase.Scheme && u.Host == trustedBase.Host && u.User == nil && u.RawQuery == "" && u.Fragment == "" && u.Path == "/"+repo+"/releases/download/"+tag+"/"+asset
+}
+
+func (s Store) repositoryLatest(ctx context.Context, base Entry) (Entry, error) {
+	if !githubRepository.MatchString(base.Repository) || strings.Contains(base.Repository, "..") {
+		return Entry{}, errors.New("invalid source repository")
+	}
+	api := strings.TrimRight(s.GitHubAPI, "/")
+	if api == "" {
+		api = "https://api.github.com/repos"
+	}
+	downloads := strings.TrimRight(s.GitHubDownloads, "/")
+	if downloads == "" {
+		downloads = "https://github.com"
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, api+"/"+base.Repository+"/releases?per_page=100", nil)
+	if err != nil {
+		return Entry{}, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "Offload")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return Entry{}, fmt.Errorf("GitHub releases returned %s", resp.Status)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20+1))
+	if err != nil {
+		return Entry{}, err
+	}
+	if len(b) > 4<<20 {
+		return Entry{}, errors.New("GitHub release list too large")
+	}
+	var releases []githubRelease
+	if err = json.Unmarshal(b, &releases); err != nil {
+		return Entry{}, err
+	}
+	var latest Entry
+	var latestVersion *semver.Version
+	for _, release := range releases {
+		if release.Draft || !strings.HasPrefix(release.TagName, "v") {
+			continue
+		}
+		version, err := semver.StrictNewVersion(strings.TrimPrefix(release.TagName, "v"))
+		if err != nil {
+			continue
+		}
+		assets := make(map[string]string, len(release.Assets))
+		for _, asset := range release.Assets {
+			assets[asset.Name] = asset.URL
+		}
+		if !validReleaseAsset(assets["extension.offload"], downloads, base.Repository, release.TagName, "extension.offload") ||
+			!validReleaseAsset(assets["extension.offload.sig"], downloads, base.Repository, release.TagName, "extension.offload.sig") ||
+			!validReleaseAsset(assets["publisher.pub"], downloads, base.Repository, release.TagName, "publisher.pub") {
+			continue
+		}
+		if latestVersion != nil && !version.GreaterThan(latestVersion) {
+			continue
+		}
+		latestVersion = version
+		latest = base
+		latest.Version = version.String()
+		latest.URL = assets["extension.offload"]
+		latest.SHA256 = ""
+		latest.Signature = ""
+		latest.SignatureURL = assets["extension.offload.sig"]
+		latest.PublisherURL = assets["publisher.pub"]
+		latest.Unverified = true
+		latest.Latest = true
+	}
+	if latestVersion == nil {
+		return Entry{}, errors.New("no signed extension release found")
+	}
+	return latest, nil
+}
+
+// withRepositoryLatest keeps the signed catalog as the verified channel and
+// adds the newest publisher-signed GitHub release as a separate, unreviewed
+// channel. Release metadata lookup failures do not hide verified packages.
+func (s Store) withRepositoryLatest(ctx context.Context, verified Releases) Releases {
+	bases := map[string]Entry{}
+	for _, e := range verified {
+		if _, ok := bases[e.Name]; !ok {
+			bases[e.Name] = e
+		}
+	}
+	type result struct {
+		name  string
+		entry Entry
+		err   error
+	}
+	results := make(chan result, len(bases))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for name, base := range bases {
+		wg.Add(1)
+		go func(name string, base Entry) {
+			defer wg.Done()
+			if base.Repository == "" {
+				results <- result{name: name, err: errors.New("source repository is not configured")}
+				return
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				results <- result{name: name, err: ctx.Err()}
+				return
+			}
+			defer func() { <-sem }()
+			entry, err := s.repositoryLatest(ctx, base)
+			results <- result{name: name, entry: entry, err: err}
+		}(name, base)
+	}
+	wg.Wait()
+	close(results)
+	byName := make(map[string]result, len(bases))
+	for r := range results {
+		byName[r.name] = r
+	}
+	for i := range verified {
+		if base, ok := bases[verified[i].Name]; ok {
+			verified[i].VerifiedVersion = base.Version
+		}
+		if r, ok := byName[verified[i].Name]; ok {
+			if r.err != nil {
+				verified[i].LatestError = r.err.Error()
+				continue
+			}
+			verified[i].LatestVersion = r.entry.Version
+			verified[i].LatestIsNewer = newer(r.entry.Version, bases[verified[i].Name].Version)
+			if verified[i].Version == r.entry.Version {
+				verified[i].Latest = true
+			}
+		}
+	}
+	for name, r := range byName {
+		if r.err != nil {
+			continue
+		}
+		found := false
+		for _, e := range verified {
+			if e.Name == name && e.Version == r.entry.Version {
+				found = true
+				break
+			}
+		}
+		if !found {
+			r.entry.VerifiedVersion = bases[name].Version
+			r.entry.LatestIsNewer = newer(r.entry.Version, r.entry.VerifiedVersion)
+			verified = append(verified, r.entry)
+		}
+	}
+	sort.SliceStable(verified, func(i, j int) bool {
+		a, b := semver.MustParse(verified[i].Version), semver.MustParse(verified[j].Version)
+		if a.Equal(b) {
+			return !verified[i].Unverified && verified[j].Unverified
+		}
+		return a.GreaterThan(b)
+	})
+	return verified
 }
 func (s Store) Install(source string, dev bool, expected string) error {
 	return s.install(source, dev, expected, nil)
@@ -333,6 +549,7 @@ func (s Store) install(source string, dev bool, expected string, restore *Record
 	var p Package
 	var b []byte
 	var e error
+	var item Entry
 	rec := Record{Source: source, Dev: dev}
 	if dev {
 		rec.Path, e = filepath.Abs(source)
@@ -341,12 +558,11 @@ func (s Store) install(source string, dev bool, expected string, restore *Record
 		}
 		p, e = Directory(rec.Path, true)
 	} else {
-		var item Entry
 		target := source
 		switch {
 		case strings.HasPrefix(source, "github:"):
 			repo := strings.Split(strings.TrimPrefix(source, "github:"), "/")
-			if len(repo) != 2 || !model.Name.MatchString(repo[0]) || !model.Name.MatchString(repo[1]) {
+			if len(repo) != 2 || !githubRepository.MatchString(strings.TrimPrefix(source, "github:")) {
 				return errors.New("use github:owner/repository")
 			}
 			target = "https://github.com/" + strings.Join(repo, "/") + "/releases/latest/download/extension.offload"
@@ -372,25 +588,44 @@ func (s Store) install(source string, dev bool, expected string, restore *Record
 			if e != nil {
 				return e
 			}
-			for _, x := range entries {
-				if x.Name == name && (ver == "" || ver == x.Version) {
-					item = x
-					break
+			if ver == "latest" {
+				verified, ok := entries.VerifiedLatest(name)
+				if !ok {
+					return errors.New("package not in index")
+				}
+				latest, ok := entries.RepositoryLatest(name)
+				if !ok {
+					if verified.LatestError != "" {
+						return fmt.Errorf("cannot read latest release for %s: %s", name, verified.LatestError)
+					}
+					return fmt.Errorf("no GitHub release found for %s", name)
+				}
+				if latest.Version != verified.Version && !newer(latest.Version, verified.Version) {
+					return fmt.Errorf("latest repository release %s is older than latest verified %s; refusing downgrade", latest.Version, verified.Version)
+				}
+				item = latest
+			} else {
+				for _, x := range entries {
+					if x.Name == name && !x.Unverified && (ver == "" || ver == x.Version) {
+						item = x
+						break
+					}
 				}
 			}
 			if item.ID == "" {
 				return errors.New("package not in index")
 			}
 			target = item.URL
+			rec.Repository = item.Repository
 			if !strings.HasPrefix(target, "https://") && (s.Index == "" || strings.HasPrefix(s.Index, "https://") || !filepath.IsAbs(target)) {
 				return errors.New("index must use HTTPS")
 			}
 		}
-		b, e = load(target)
+		b, e = s.get(context.Background(), target)
 		if e != nil && restore == nil && strings.HasPrefix(source, "github:") {
 			// During a beta GitHub may have no stable "latest" release.
 			repo := strings.TrimPrefix(source, "github:")
-			data, err := load("https://api.github.com/repos/" + repo + "/releases?per_page=10")
+			data, err := s.get(context.Background(), "https://api.github.com/repos/"+repo+"/releases?per_page=10")
 			var releases []struct {
 				Assets []struct {
 					URL string `json:"browser_download_url"`
@@ -401,7 +636,7 @@ func (s Store) install(source string, dev bool, expected string, restore *Record
 				for _, release := range releases {
 					for _, asset := range release.Assets {
 						if strings.HasPrefix(asset.URL, "https://github.com/"+repo+"/releases/download/") && strings.HasSuffix(asset.URL, "/extension.offload") {
-							b, e = load(asset.URL)
+							b, e = s.get(context.Background(), asset.URL)
 							break search
 						}
 					}
@@ -410,6 +645,24 @@ func (s Store) install(source string, dev bool, expected string, restore *Record
 		}
 		if e != nil {
 			return e
+		}
+		if item.Unverified {
+			if item.SignatureURL == "" || item.PublisherURL == "" {
+				return errors.New("latest GitHub release is missing publisher signature assets")
+			}
+			sig, err := s.get(context.Background(), item.SignatureURL)
+			if err != nil {
+				return fmt.Errorf("download publisher signature: %w", err)
+			}
+			publisher, err := s.get(context.Background(), item.PublisherURL)
+			if err != nil {
+				return fmt.Errorf("download publisher key: %w", err)
+			}
+			item.Signature = strings.TrimSpace(string(sig))
+			item.SHA256 = model.Hash(b)
+			if strings.TrimSpace(string(publisher)) != item.Key || !verify(item.Key, item.Signature, b) {
+				return errors.New("latest release does not match the catalog-trusted publisher key or signature")
+			}
 		}
 		rec.Digest = model.Hash(b)
 		if restore != nil && rec.Digest != restore.Digest {
@@ -426,6 +679,10 @@ func (s Store) install(source string, dev bool, expected string, restore *Record
 	}
 	if e != nil {
 		return e
+	}
+	if restore != nil {
+		rec.Source = restore.Source
+		rec.Repository = restore.Repository
 	}
 	name := filepath.Base(p.Metadata.ID)
 	if expected != "" && name != expected {
@@ -449,7 +706,11 @@ func (s Store) install(source string, dev bool, expected string, restore *Record
 	for _, env := range appendEnv(p.Manifest) {
 		rec.Images = append(rec.Images, env.Image)
 	}
-	prompt := fmt.Sprintf("%s@%s from %q\nSHA256 %s\nPermissions %s\nImages %q\nInstall?", p.Metadata.ID, rec.Version, source, rec.Digest, model.JSON(rec.Permissions), rec.Images)
+	trust := "catalog verified"
+	if item.Unverified {
+		trust = "newest repository release; not catalog reviewed (publisher signature checked)"
+	}
+	prompt := fmt.Sprintf("%s@%s · %s from %q\nSHA256 %s\nPermissions %s\nImages %q\nInstall?", p.Metadata.ID, rec.Version, trust, source, rec.Digest, model.JSON(rec.Permissions), rec.Images)
 	if s.InstallPrompt != nil {
 		prompt = s.InstallPrompt(p.Metadata.ID, rec)
 	}
@@ -510,6 +771,8 @@ func (s Store) Manage(op, name string) error {
 		source := prev.Source
 		if prev.Dev {
 			source = prev.Path
+		} else if prev.Repository != "" && strings.HasSuffix(prev.Source, "@latest") {
+			source = "github:" + prev.Repository
 		} else if prev.FromCatalog(name) {
 			source = name + "@" + prev.Version
 		}

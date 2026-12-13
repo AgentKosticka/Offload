@@ -9,10 +9,10 @@ import (
 	"offload.dev/offload/internal/extensions"
 )
 
-// Listing local extensions remains usable offline. Only rich views with
+// Listing local extensions remains usable offline. Rich and JSON views with
 // catalog installations make a best-effort, time-bounded update check.
 func (o *options) installed(s extensions.Store, names []string) map[string]extensions.Installation {
-	if !o.ui.Rich {
+	if !o.ui.Rich && !o.ui.JSON {
 		return nil
 	}
 	installed := s.Installed(names)
@@ -61,13 +61,23 @@ func (o *options) browse(s extensions.Store, args []string, install bool) error 
 			return err
 		}
 		source := it.Name + "@" + it.Version
+		if it.Unverified {
+			source = it.Name + "@latest"
+		}
 		if install {
 			o.ui.Start("Verifying "+source, 0)
 			return o.result(s.Install(source, false, ""), "Installed "+source)
 		}
 		if err = o.ui.Display(it.Name, it); err == nil {
 			o.ui.UpdateHint(it.Name, installed[it.Name])
-			o.ui.Notice("Install with offload extension install " + source)
+			verified, latest := it.VerifiedVersion, it.LatestVersion
+			if verified == "" {
+				verified = it.Version
+			}
+			o.ui.Notice("Install latest verified: offload extension install " + it.Name + "@" + verified)
+			if latest != "" && latest != verified && it.LatestIsNewer {
+				o.ui.Notice("Install newest repo release (not catalog reviewed): offload extension install " + it.Name + "@latest")
+			}
 		}
 		return err
 	}

@@ -176,6 +176,15 @@ func TestTerminalCatalog(t *testing.T) {
 	}
 	if got := terminal(t, 0, "extension list --json"); !strings.Contains(got, "\"sample\"") {
 		t.Fatal(got)
+	} else {
+		var installed []struct {
+			Name           string
+			LatestVerified string
+			Latest         string
+		}
+		if err = json.Unmarshal([]byte(got), &installed); err != nil || len(installed) != 1 || installed[0].LatestVerified != "1.0.0" || installed[0].Latest != "Unavailable" {
+			t.Fatal(got, err)
+		}
 	}
 	manifest := "sample/offload-extension.yaml"
 	if err := os.WriteFile(manifest, []byte(strings.Replace(read(manifest), "version: 1.0.0", "version: 1.10.0", 1)), 0644); err != nil {
@@ -205,20 +214,33 @@ func TestTerminalCatalog(t *testing.T) {
 			t.Fatalf("%s: %q", args, out)
 		}
 	}
+	out = terminal(t, 0, "extension search sample")
+	if !strings.Contains(out, "VERIFIED") || !strings.Contains(out, "LATEST") {
+		t.Fatal(out)
+	}
 	out = terminal(t, 0, "extension search --json")
-	var releases extensions.Releases
-	if err = json.Unmarshal([]byte(out), &releases); err != nil || len(releases) != 1 || releases[0].Version != "1.10.0" {
+	var releases []struct {
+		Name           string
+		LatestVerified string
+		Latest         string
+	}
+	if err = json.Unmarshal([]byte(out), &releases); err != nil || len(releases) != 1 || releases[0].Name != "sample" || releases[0].LatestVerified != "1.10.0" || releases[0].Latest != "Unavailable" {
 		t.Fatal(out, err)
 	}
 	out = terminal(t, 0, "extension search --all-versions --json")
-	if err = json.Unmarshal([]byte(out), &releases); err != nil || len(releases) != 2 {
+	var versions []struct {
+		Name    string
+		Version string
+		State   string
+	}
+	if err = json.Unmarshal([]byte(out), &versions); err != nil || len(versions) != 2 {
 		t.Fatal(out, err)
 	}
 	out = terminal(t, 0, "extension update sample --yes")
 	if !strings.Contains(out, "1.0.0 → 1.10.0") {
 		t.Fatal(out)
 	}
-	out = terminal(t, 0, "extension search", "sample", "\r", "Choose an older release", "\x1b[B\x1b[B\r", "Choose a version", "\r", "Proceed?", "y")
+	out = terminal(t, 0, "extension search", "sample", "\r", "Choose an older verified release", "\x1b[B\x1b[B\r", "Choose a version", "\r", "Proceed?", "y")
 	if !strings.Contains(out, "Installed sample@1.0.0") {
 		t.Fatalf("%q", out)
 	}

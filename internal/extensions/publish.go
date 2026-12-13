@@ -54,7 +54,7 @@ func (s Store) Bundle(p Package, archive []byte, repo, out string) (Release, err
 	id := strings.Split(m.ID, "/")
 	item = Release{Entry: Entry{Name: id[1], ID: m.ID, Version: m.Version, Description: m.Description,
 		SHA256: model.Hash(archive), Key: pub, Signature: signature,
-		URL: fmt.Sprintf("https://github.com/%s/releases/download/v%s/extension.offload", repo, m.Version)},
+		URL: fmt.Sprintf("https://github.com/%s/releases/download/v%s/extension.offload", repo, m.Version), Repository: repo},
 		Publisher: id[0], Core: p.Compatibility.Core}
 	return item, nil
 }

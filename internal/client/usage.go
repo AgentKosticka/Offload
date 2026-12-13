@@ -19,8 +19,8 @@ type commandSpec struct {
 
 var groups = map[string][]commandSpec{
 	"extension": {
-		{"search [TEXT] [--all-versions]", "Search the latest releases", 0, 1},
-		{"install [NAME[@VERSION]]", "Install a release or pick a version", 0, 1},
+		{"search [TEXT] [--all-versions]", "Compare latest verified and repository releases", 0, 1},
+		{"install [NAME[@VERSION|latest]]", "Install a verified or newest repository release", 0, 1},
 		{"list", "List installed versions and updates", 0, 0},
 		{"info NAME", "Inspect source and permissions", 1, 1},
 		{"update NAME", "Update from the original source", 1, 1},
@@ -209,8 +209,10 @@ func validateSource(source string) error {
 			return errors.New("invalid extension name or package source")
 		}
 		if pinned {
-			if _, err := semver.StrictNewVersion(version); err != nil {
-				return errors.New("use NAME@VERSION with a semantic version such as 1.2.3")
+			if version != "latest" {
+				if _, err := semver.StrictNewVersion(version); err != nil {
+					return errors.New("use NAME@VERSION with a semantic version such as 1.2.3, or NAME@latest")
+				}
 			}
 		}
 	}
@@ -237,7 +239,7 @@ func commandHelp(args []string) (string, [][]string, string) {
 	if name == "extension" {
 		examples = "offload extension search cmake   ·   offload extension install cmake"
 		if len(args) > 1 && args[1] == "install" {
-			examples = "offload extension install cmake@VERSION\noffload extension install --dev DIR\noffload extension install github:OWNER/REPO\noffload extension install https://example.org/extension.offload\noffload extension install ./extension.offload"
+			examples = "offload extension install cmake@VERSION\noffload extension install cmake@latest\noffload extension install --dev DIR\noffload extension install github:OWNER/REPO\noffload extension install https://example.org/extension.offload\noffload extension install ./extension.offload"
 		}
 	}
 	return name, rows, examples

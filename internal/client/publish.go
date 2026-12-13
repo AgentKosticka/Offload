@@ -224,6 +224,9 @@ func mergeEntry(b []byte, item extensions.Release) ([]byte, error) {
 		if old.ID != item.ID || old.Key != item.Key {
 			return nil, fmt.Errorf("catalog name %s is already assigned to a different publisher or key", item.Name)
 		}
+		if old.Repository != item.Repository {
+			return nil, fmt.Errorf("catalog name %s is already assigned to a different repository", item.Name)
+		}
 		if old.Version == item.Version {
 			if old.SHA256 != item.SHA256 || old.URL != item.URL {
 				return nil, fmt.Errorf("this catalog version already exists, bump the version")

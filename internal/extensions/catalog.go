@@ -6,15 +6,16 @@ import (
 	"github.com/Masterminds/semver/v3"
 )
 
-// Releases is the verified catalog, newest semantic version first. The first
-// match is also the release installed by an unversioned name.
+// Releases contains signed catalog entries and, when available, a separate
+// repository-latest entry. Latest filters to the signed catalog channel so an
+// unversioned install remains the latest verified release.
 type Releases []Entry
 
 func (all Releases) Latest() Releases {
 	var latest Releases
 	seen := map[string]bool{}
 	for _, e := range all {
-		if !seen[e.Name] {
+		if !e.Unverified && !seen[e.Name] {
 			latest = append(latest, e)
 			seen[e.Name] = true
 		}
@@ -22,10 +23,38 @@ func (all Releases) Latest() Releases {
 	return latest
 }
 
+func (all Releases) VerifiedLatest(name string) (Entry, bool) {
+	for _, e := range all.Latest() {
+		if e.Name == name {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
+func (all Releases) RepositoryLatest(name string) (Entry, bool) {
+	for _, e := range all {
+		if e.Name == name && e.Latest {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
 func (all Releases) Versions(name string) Releases {
 	var result Releases
 	for _, e := range all {
 		if e.Name == name {
+			result = append(result, e)
+		}
+	}
+	return result
+}
+
+func (all Releases) VerifiedVersions(name string) Releases {
+	var result Releases
+	for _, e := range all {
+		if e.Name == name && !e.Unverified {
 			result = append(result, e)
 		}
 	}
@@ -41,8 +70,10 @@ func (r Record) FromCatalog(name string) bool {
 
 type Installation struct {
 	Record
-	Update string
-	Err    error
+	Update, LatestVerified, Latest string
+	LatestError                    string
+	LatestIsNewer                  bool
+	Err                            error
 }
 
 func (s Store) Installed(names []string) map[string]Installation {
@@ -64,6 +95,21 @@ func newer(next, current string) bool {
 }
 
 func (s Store) MarkUpdates(installed map[string]Installation, all Releases) {
+	for name, r := range installed {
+		if !r.FromCatalog(name) {
+			continue
+		}
+		if verified, ok := all.VerifiedLatest(name); ok {
+			r.LatestVerified = verified.Version
+		}
+		if latest, ok := all.RepositoryLatest(name); ok {
+			r.Latest = latest.Version
+			r.LatestIsNewer = latest.LatestIsNewer
+		} else if verified, ok := all.VerifiedLatest(name); ok {
+			r.LatestError = verified.LatestError
+		}
+		installed[name] = r
+	}
 	for _, e := range all.Latest() {
 		r, ok := installed[e.Name]
 		if !ok || !r.FromCatalog(e.Name) || !newer(e.Version, r.Version) {

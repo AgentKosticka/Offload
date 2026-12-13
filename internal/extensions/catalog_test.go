@@ -1,6 +1,10 @@
 package extensions
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -156,6 +160,146 @@ func TestUpdateSourceAndIdentity(t *testing.T) {
 	}
 	if newer("1.10.0-beta.1", "1.10.0") || newer("1.2.0", "1.10.0") {
 		t.Fatal("offered downgrade")
+	}
+}
+
+func TestRepositoryLatestIsSeparateAndPublisherVerified(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "publisher.key")
+	if err := Keygen(key); err != nil {
+		t.Fatal(err)
+	}
+	read := func(path string) string {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	pack := func(version string) []byte {
+		t.Helper()
+		b, err := Pack(pkg(t, strings.Replace(manifest, "version: 1.0.0", "version: "+version, 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	verifiedBytes := pack("1.0.0")
+	verifiedPath := filepath.Join(dir, "verified.offload")
+	if err := os.WriteFile(verifiedPath, verifiedBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Sign(key, verifiedPath); err != nil {
+		t.Fatal(err)
+	}
+	latestBytes := pack("1.1.0")
+	latestPath := filepath.Join(dir, "latest.offload")
+	if err := os.WriteFile(latestPath, latestBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Sign(key, latestPath); err != nil {
+		t.Fatal(err)
+	}
+	pub := read(key + ".pub")
+	assetBase := "https://github.com"
+	verifiedURL := assetBase + "/test/repo/releases/download/v1.0.0/extension.offload"
+	versionPath := "/test/repo/releases/download/v1.1.0/"
+	assets := map[string]string{
+		"extension.offload":     assetBase + versionPath + "extension.offload",
+		"extension.offload.sig": assetBase + versionPath + "extension.offload.sig",
+		"publisher.pub":         assetBase + versionPath + "publisher.pub",
+	}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/test/repo/releases" || r.URL.Query().Get("per_page") != "100" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]any{map[string]any{
+			"tag_name": "v1.1.0",
+			"draft":    false,
+			"assets": []map[string]string{
+				{"name": "extension.offload", "browser_download_url": assets["extension.offload"]},
+				{"name": "extension.offload.sig", "browser_download_url": assets["extension.offload.sig"]},
+				{"name": "publisher.pub", "browser_download_url": assets["publisher.pub"]},
+			},
+		}})
+	}))
+	defer api.Close()
+
+	entry := Entry{Name: "demo", ID: "test/demo", Version: "1.0.0", Description: "Example", Repository: "test/repo",
+		URL: verifiedURL, SHA256: model.Hash(verifiedBytes), Key: pub, Signature: read(verifiedPath + ".sig")}
+	index := filepath.Join(dir, "index")
+	if err := os.WriteFile(index, model.JSON([]Entry{entry}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Sign(key, index); err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(_ context.Context, source string) ([]byte, error) {
+		switch source {
+		case verifiedURL:
+			return verifiedBytes, nil
+		case assets["extension.offload"]:
+			return latestBytes, nil
+		case assets["extension.offload.sig"]:
+			return []byte(read(latestPath + ".sig")), nil
+		case assets["publisher.pub"]:
+			return []byte(pub), nil
+		}
+		return os.ReadFile(source)
+	}
+	s := Store{
+		Dir: dir, Index: index, Key: pub, GitHubAPI: api.URL + "/repos", GitHubDownloads: assetBase,
+		Approve: func(string) bool { return true }, fetch: fetch,
+	}
+	all, err := s.Catalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := all.VerifiedLatest("demo"); !ok || got.Version != "1.0.0" || got.LatestVersion != "1.1.0" {
+		t.Fatalf("verified entry = %#v, %v", got, ok)
+	}
+	if got, ok := all.RepositoryLatest("demo"); !ok || !got.Unverified || !got.LatestIsNewer || got.Version != "1.1.0" {
+		t.Fatalf("repository latest = %#v, %v", got, ok)
+	}
+	if got := all.Latest(); len(got) != 1 || got[0].Version != "1.0.0" {
+		t.Fatalf("verified latest changed: %#v", got)
+	}
+	if err = s.Install("demo", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	installed := s.Installed(s.List())
+	s.MarkUpdates(installed, all)
+	if got := installed["demo"]; got.LatestVerified != "1.0.0" || got.Latest != "1.1.0" || !got.LatestIsNewer || got.Update != "" {
+		t.Fatalf("installed release channels = %#v", got)
+	}
+	if p, err := s.Load("demo"); err != nil || p.Metadata.Version != "1.0.0" {
+		t.Fatalf("default install = %#v, %v", p.Metadata, err)
+	}
+	if err = s.Install("demo@latest", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := s.Load("demo"); err != nil || p.Metadata.Version != "1.1.0" {
+		t.Fatalf("latest install = %#v, %v", p.Metadata, err)
+	}
+	if rec, err := s.Get("demo"); err != nil || rec.Source != "demo@latest" || rec.Repository != "test/repo" {
+		t.Fatalf("latest receipt = %#v, %v", rec, err)
+	}
+	if err = s.Install("demo@1.0.0", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Manage("rollback", "demo"); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := s.Load("demo"); err != nil || p.Metadata.Version != "1.1.0" {
+		t.Fatalf("latest rollback = %#v, %v", p.Metadata, err)
+	}
+	if err = os.WriteFile(latestPath+".sig", []byte(strings.Repeat("0", 128)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Install("demo@latest", false, ""); err == nil || !strings.Contains(err.Error(), "publisher key or signature") {
+		t.Fatalf("invalid latest signature accepted: %v", err)
 	}
 }
 

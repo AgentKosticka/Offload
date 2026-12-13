@@ -117,7 +117,7 @@ Use these steps if you prefer to download and verify releases yourself, or if yo
 
 ### 1. Install the client
 
-Download the bundle for your **client's** architecture from [v1.0.0-beta.3](https://github.com/AgentKosticka/Offload/releases/tag/v1.0.0-beta.3): `offload-amd64.tar.gz` (x86-64) or `offload-arm64.tar.gz` (ARM64). Both bundles include the server binaries for both architectures.
+Download the bundle for your **client's** architecture from [v1.0.0-beta.4](https://github.com/AgentKosticka/Offload/releases/tag/v1.0.0-beta.4): `offload-amd64.tar.gz` (x86-64) or `offload-arm64.tar.gz` (ARM64). Both bundles include the server binaries for both architectures.
 
 Download `SHA256SUMS` and `SHA256SUMS.sig` from the same release. Verify them before extracting the archive, following [Verify a release](docs/operations.md#verify-a-release). The verification key is in [api/publisher.pub](api/publisher.pub); obtain it from a trusted checkout.
 
@@ -171,7 +171,7 @@ offload doctor
 For a fresh deployment, you can also skip `offload server setup` and build the controller yourself. On the client, get the deployment files from the same release as your verified binaries:
 
 ```sh
-git clone --branch v1.0.0-beta.3 --depth 1 https://github.com/AgentKosticka/Offload.git
+git clone --branch v1.0.0-beta.4 --depth 1 https://github.com/AgentKosticka/Offload.git
 ssh user@host 'umask 077; mkdir -p ~/offload ~/.local/share/offload; uname -m'
 scp Offload/deploy/docker/{Dockerfile,compose.yaml} user@host:offload/
 # For an aarch64 server, use offloadd-linux-arm64 instead.
@@ -288,17 +288,18 @@ offload extension install ./extension.offload
 
 ### Versions and updates
 
-Search shows the newest release of each extension. In `offload extension search`, select an extension with multiple versions to see **Choose an older release**. You can also pick a version in `offload extension install`.
+Search shows **LATEST VERIFIED** from the signed catalog and **LATEST** from each extension's GitHub releases. The catalog version has been reviewed and signed into the index; a newer repository release is marked as not catalog reviewed. `offload extension install NAME` installs the latest verified release. Use `offload extension install NAME@latest` to choose the newest repository release; Offload checks its publisher signature against the key trusted by the catalog before installation. In interactive search, choose between those channels or select an older verified version.
 
 ```sh
 offload extension search cmake --all-versions
-offload extension install cmake@VERSION  # Replace VERSION with a listed version.
+offload extension install cmake@VERSION  # Replace VERSION with a verified version.
+offload extension install cmake@latest   # Newest repository release, not catalog reviewed.
 offload extension list
 offload extension update cmake
 offload extension rollback cmake
 ```
 
-Offload keeps one installed version per extension. Rich list and info views show available catalog updates. Updating a catalog install moves to the newest release even if you previously chose a specific version. Rollback retrieves the prior release from its source and verifies its checksum. See [extension storage and rollback](docs/operations.md#extension-storage-and-rollback).
+Offload keeps one installed version per extension. Rich list and info views show the latest verified and repository versions. `offload extension update NAME` updates to the latest verified version; installing `NAME@latest` is an explicit choice to use a newer release that has not been reviewed into the catalog. Rollback retrieves the prior release and verifies its checksum. See [extension storage and rollback](docs/operations.md#extension-storage-and-rollback).
 
 Packages from the [official catalog](https://github.com/AgentKosticka/offload-index) are checked against signed metadata. Direct installations show a checksum for manual verification. Review the source and requested permissions before installing any extension.
 

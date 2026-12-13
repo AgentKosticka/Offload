@@ -3,7 +3,7 @@
 set -euo pipefail
 main() (
   set -euo pipefail
-  version=v1.0.0-beta.3
+  version=v1.0.0-beta.4
   base="https://github.com/AgentKosticka/Offload/releases/download/$version"
   bin=${OFFLOAD_BIN_DIR:-"$HOME/.local/bin"}
   [[ $(uname -s) == Linux ]] || { echo "Offload requires Linux." >&2; exit 1; }

@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const Version = "1.0.0-beta.3"
+const Version = "1.0.0-beta.4"
 const CompatibilityVersion = "1.0.0"
 const API = "offload.dev/v1"
 const Protocol = 1
