@@ -1,0 +1,34 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "title":"Offload extension v1",
+  "type":"object","additionalProperties":false,
+  "required":["apiVersion","kind","metadata","compatibility","environment","actions"],
+  "properties":{
+    "apiVersion":{"const":"offload.dev/v1"},
+    "kind":{"const":"Extension"},
+    "metadata":{"type":"object","required":["id","name","version","license"],"properties":{
+      "id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+      "name":{"type":"string"},"version":{"type":"string"},"license":{"type":"string"},"description":{"type":"string"}
+    }},
+    "compatibility":{"type":"object","required":["core"],"properties":{"core":{"type":"string"}}},
+    "environment":{"$ref":"#/$defs/env"},
+    "environments":{"type":"object","additionalProperties":{"$ref":"#/$defs/env"}},
+    "detect":{"type":"object","properties":{"files":{"$ref":"#/$defs/list"}}},
+    "sync":{"type":"object","properties":{"exclude":{"$ref":"#/$defs/list"}}},
+    "permissions":{"type":"object","properties":{"projectRead":{"$ref":"#/$defs/list"},"artifactWrite":{"$ref":"#/$defs/list"},"remoteNetwork":{"type":"boolean"}}},
+    "plugin":{"const":"plugin.wasm"},
+    "hooks":{"type":"array","items":{"enum":["detect","plan","resolve","artifacts","inputs","diagnostics"]}},
+    "caches":{"type":"array","items":{"type":"object","required":["id","path"],"properties":{"id":{"type":"string"},"path":{"type":"string","pattern":"^/cache/[^/]+$"},"key":{"type":"string"}}}},
+    "resources":{"type":"object","properties":{"cpus":{"type":"integer"},"memory":{"type":"string"},"timeout":{"type":"string"}}},
+    "inputs":{"type":"object","additionalProperties":{"type":"object","properties":{"type":{"enum":["string","boolean","integer"]},"default":{"type":"string"},"choices":{"$ref":"#/$defs/list"}}}},
+    "actions":{"type":"object","minProperties":1,"additionalProperties":{"$ref":"#/$defs/action"}}
+  },
+  "$defs":{
+    "list":{"type":"array","items":{"type":"string"}},
+    "env":{"type":"object","required":["image"],"properties":{"image":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}}}},
+    "action":{"type":"object","properties":{
+      "steps":{"type":"array","items":{"type":"object","required":["argv"],"properties":{"argv":{"$ref":"#/$defs/list"},"name":{"type":"string"},"dir":{"type":"string"},"allowFailure":{"type":"boolean"}}}},
+      "artifacts":{"type":"array","items":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string"}}}}
+    }}
+  }
+}

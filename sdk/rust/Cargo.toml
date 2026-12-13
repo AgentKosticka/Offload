@@ -1,0 +1,9 @@
+[package]
+name = "offload-sdk"
+version = "1.0.0"
+license = "Apache-2.0"
+edition = "2021"
+description = "WASI planning interface for Offload extensions"
+
+[dependencies]
+serde_json = "1"

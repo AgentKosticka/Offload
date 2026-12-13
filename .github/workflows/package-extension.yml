@@ -1,0 +1,40 @@
+name: Package extension
+on:
+  workflow_call:
+    inputs:
+      build_wasm:
+        type: boolean
+        default: false
+permissions: {contents: read}
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: extension
+      - uses: actions/checkout@v4
+        with:
+          repository: AgentKosticka/Offload
+          ref: v1.0.0-beta.1
+          path: core
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - run: cd core && go build -o ../offload ./cmd/offload
+      - if: inputs.build_wasm
+        run: |
+          rustup target add wasm32-wasip1
+          cd extension
+          cargo test --manifest-path plugin/Cargo.toml --locked
+          cargo build --manifest-path plugin/Cargo.toml --locked --release --target wasm32-wasip1
+          cp plugin/target/wasm32-wasip1/release/*.wasm plugin.wasm
+      - run: |
+          ./offload extension validate extension
+          ./offload extension test extension
+          ./offload extension pack extension
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension
+          path: extension.offload

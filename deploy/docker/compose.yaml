@@ -1,0 +1,20 @@
+name: offload
+services:
+  server:
+    image: ${OFFLOAD_IMAGE:-offload-server:local}
+    container_name: offload-server
+    restart: unless-stopped
+    network_mode: none
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    environment:
+      OFFLOAD_DATA: ${HOME}/.local/share/offload
+      CPUS: ${CPUS:-2}
+      MEMORY_GIB: ${MEMORY_GIB:-2}
+      SLOTS: ${SLOTS:-1}
+      STORAGE_GIB: ${STORAGE_GIB:-15}
+      JOB_DAYS: ${JOB_DAYS:-14}
+      WORKSPACE_DAYS: ${WORKSPACE_DAYS:-30}
+    volumes:
+      - ${HOME}/.local/share/offload:${HOME}/.local/share/offload
+      - ${XDG_RUNTIME_DIR}/docker.sock:/var/run/docker.sock
