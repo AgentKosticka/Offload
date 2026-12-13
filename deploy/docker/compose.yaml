@@ -9,6 +9,7 @@ services:
     cap_drop: [ALL]
     environment:
       OFFLOAD_DATA: ${HOME}/.local/share/offload
+      SHELL: ${SHELL:-/bin/sh}
       CPUS: ${CPUS:-2}
       MEMORY_GIB: ${MEMORY_GIB:-2}
       SLOTS: ${SLOTS:-1}

@@ -117,7 +117,7 @@ Use these steps if you prefer to download and verify releases yourself, or if yo
 
 ### 1. Install the client
 
-Download the bundle for your **client's** architecture from [v1.0.0-beta.2](https://github.com/AgentKosticka/Offload/releases/tag/v1.0.0-beta.2): `offload-amd64.tar.gz` (x86-64) or `offload-arm64.tar.gz` (ARM64). Both bundles include the server binaries for both architectures.
+Download the bundle for your **client's** architecture from [v1.0.0-beta.3](https://github.com/AgentKosticka/Offload/releases/tag/v1.0.0-beta.3): `offload-amd64.tar.gz` (x86-64) or `offload-arm64.tar.gz` (ARM64). Both bundles include the server binaries for both architectures.
 
 Download `SHA256SUMS` and `SHA256SUMS.sig` from the same release. Verify them before extracting the archive, following [Verify a release](docs/operations.md#verify-a-release). The verification key is in [api/publisher.pub](api/publisher.pub); obtain it from a trusted checkout.
 
@@ -171,7 +171,7 @@ offload doctor
 For a fresh deployment, you can also skip `offload server setup` and build the controller yourself. On the client, get the deployment files from the same release as your verified binaries:
 
 ```sh
-git clone --branch v1.0.0-beta.2 --depth 1 https://github.com/AgentKosticka/Offload.git
+git clone --branch v1.0.0-beta.3 --depth 1 https://github.com/AgentKosticka/Offload.git
 ssh user@host 'umask 077; mkdir -p ~/offload ~/.local/share/offload; uname -m'
 scp Offload/deploy/docker/{Dockerfile,compose.yaml} user@host:offload/
 # For an aarch64 server, use offloadd-linux-arm64 instead.

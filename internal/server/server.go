@@ -24,8 +24,20 @@ import (
 	"unicode/utf8"
 )
 
+type RunIO struct {
+	Out, Err io.Writer
+	PTY      bool
+	Stdin    bool
+	Term     string
+	Rows     uint16
+	Cols     uint16
+	Attach   func(in io.WriteCloser, resize func(rows, cols uint16), isPTY bool)
+	Detach   func()
+	Size     func() (uint16, uint16)
+}
+
 type Runner interface {
-	Run(context.Context, string, string, model.Plan, io.Writer, io.Writer) (int, error)
+	Run(context.Context, string, string, model.Plan, RunIO) (int, error)
 	Cleanup(string) error
 }
 type Limits struct{ CPUs, Memory, Slots, Budget, Days, Logs int }
@@ -37,7 +49,156 @@ type Server struct {
 	mu     sync.Mutex
 	busy   map[string]bool
 	active map[string]context.CancelFunc
+	wakers map[string]chan struct{}
 	slots  chan struct{}
+}
+
+type jobIO struct {
+	mu      sync.Mutex
+	writeMu sync.Mutex
+	in      io.WriteCloser
+	resize  func(uint16, uint16)
+	pty     bool
+	rows    uint16
+	cols    uint16
+	buf     []byte
+	eof     bool
+	closed  bool
+}
+
+func (j *jobIO) Attach(w io.WriteCloser, resize func(uint16, uint16), isPTY bool) {
+	j.writeMu.Lock()
+	defer j.writeMu.Unlock()
+	j.mu.Lock()
+	if j.closed {
+		j.mu.Unlock()
+		_ = w.Close()
+		return
+	}
+	j.in = w
+	j.resize = resize
+	j.pty = isPTY
+	rows, cols := j.rows, j.cols
+	pending := j.buf
+	j.buf = nil
+	eof := j.eof
+	j.mu.Unlock()
+	if resize != nil && rows > 0 && cols > 0 {
+		resize(rows, cols)
+	}
+	if len(pending) > 0 {
+		if e := writeAll(w, pending); e != nil {
+			_ = w.Close()
+		}
+	}
+	if eof && !isPTY {
+		_ = w.Close()
+	}
+}
+
+func (j *jobIO) Detach() {
+	j.mu.Lock()
+	j.in = nil
+	j.resize = nil
+	j.mu.Unlock()
+}
+
+func (j *jobIO) Size() (uint16, uint16) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.rows, j.cols
+}
+
+func (j *jobIO) Close() {
+	j.writeMu.Lock()
+	defer j.writeMu.Unlock()
+	j.mu.Lock()
+	j.closed = true
+	w := j.in
+	isPTY := j.pty
+	j.in = nil
+	j.resize = nil
+	j.buf = nil
+	j.mu.Unlock()
+	if w != nil && !isPTY {
+		_ = w.Close()
+	}
+}
+
+func (j *jobIO) write(p []byte) error {
+	j.writeMu.Lock()
+	defer j.writeMu.Unlock()
+	j.mu.Lock()
+	if j.closed || j.eof {
+		j.mu.Unlock()
+		return errors.New("stdin is closed")
+	}
+	w := j.in
+	if w == nil {
+		const maxPending = 1 << 20
+		if len(p) > maxPending-len(j.buf) {
+			j.mu.Unlock()
+			return errors.New("stdin buffer exceeded 1 MiB before process startup")
+		}
+		j.buf = append(j.buf, p...)
+		j.mu.Unlock()
+		return nil
+	}
+	j.mu.Unlock()
+	return writeAll(w, p)
+}
+
+func writeAll(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if n > 0 {
+			p = p[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func (j *jobIO) setSize(rows, cols uint16) {
+	j.mu.Lock()
+	j.rows, j.cols = rows, cols
+	fn := j.resize
+	j.mu.Unlock()
+	if fn != nil {
+		fn(rows, cols)
+	}
+}
+
+func (j *jobIO) closeInput() error {
+	j.writeMu.Lock()
+	defer j.writeMu.Unlock()
+	j.mu.Lock()
+	if j.eof || j.closed {
+		j.mu.Unlock()
+		return nil
+	}
+	j.eof = true
+	w := j.in
+	isPTY := j.pty
+	if isPTY {
+		if w == nil {
+			j.buf = append(j.buf, 4)
+		}
+	} else {
+		j.in = nil
+	}
+	j.mu.Unlock()
+	if w != nil && isPTY {
+		return writeAll(w, []byte{4})
+	} else if w != nil {
+		return w.Close()
+	}
+	return nil
 }
 
 func Open(base string, l Limits, r Runner) (*Server, error) {
@@ -57,7 +218,7 @@ func Open(base string, l Limits, r Runner) (*Server, error) {
 	if _, e = db.Exec("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, workspace TEXT, state TEXT, created INTEGER, code INTEGER, error TEXT)"); e != nil {
 		return nil, e
 	}
-	s := &Server{base, db, l, r, sync.Mutex{}, map[string]bool{}, map[string]context.CancelFunc{}, make(chan struct{}, l.Slots)}
+	s := &Server{base, db, l, r, sync.Mutex{}, map[string]bool{}, map[string]context.CancelFunc{}, map[string]chan struct{}{}, make(chan struct{}, l.Slots)}
 	jobs, e := s.list("WHERE code<0")
 	if e != nil {
 		return nil, e
@@ -70,8 +231,30 @@ func Open(base string, l Limits, r Runner) (*Server, error) {
 	}
 	return s, nil
 }
+func (s *Server) waker(id string) chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ch := s.wakers[id]
+	if ch == nil {
+		ch = make(chan struct{}, 1)
+		s.wakers[id] = ch
+	}
+	return ch
+}
+func (s *Server) wake(id string) {
+	s.mu.Lock()
+	ch := s.wakers[id]
+	s.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
 func (s *Server) update(id, state string, code int, msg string) error {
 	_, e := s.db.Exec("UPDATE jobs SET state=?, code=?, error=? WHERE id=?", state, code, msg, id)
+	s.wake(id)
 	return e
 }
 func (s *Server) list(filter string, args ...any) ([]model.Job, error) {
@@ -109,8 +292,15 @@ func (s *Server) Serve(conn net.Conn) {
 		_ = c.Send(model.Event{Kind: "error", Text: e.Error(), Code: 125})
 	}
 }
+func remoteShell() string {
+	shell := strings.TrimSpace(os.Getenv("SHELL"))
+	if !filepath.IsAbs(shell) || strings.ContainsAny(shell, " \t\r\n\x00\"'`$;|&<>") {
+		return "/bin/sh"
+	}
+	return shell
+}
 func (s *Server) handle(c *wire.Conn) error {
-	if e := c.Send(model.Event{Kind: "hello", Code: model.Protocol, Data: model.JSON(map[string]any{"delta": true, "version": model.Version, "arch": runtime.GOARCH, "limits": s.limits})}); e != nil {
+	if e := c.Send(model.Event{Kind: "hello", Code: model.Protocol, Data: model.JSON(map[string]any{"delta": true, "pty": true, "stdin": true, "version": model.Version, "arch": runtime.GOARCH, "shell": remoteShell(), "limits": s.limits})}); e != nil {
 		return e
 	}
 	var req model.Request
@@ -244,11 +434,50 @@ func (s *Server) submit(c *wire.Conn, q model.Request) error {
 	s.active[id] = cancel
 	s.mu.Unlock()
 	accepted = true
-	go s.run(ctx, cancel, id, q, timeout)
+	ioState := &jobIO{pty: q.PTY, rows: q.Rows, cols: q.Cols}
+	go s.run(ctx, cancel, id, q, timeout, ioState)
 	if e = c.Send(model.Event{Kind: "accepted", ID: id}); e != nil {
+		cancel()
+		ioState.Close()
 		return e
 	}
+	if q.Stdin || q.PTY {
+		go s.readInput(c, ioState, cancel)
+	}
 	return s.follow(c, id)
+}
+func (s *Server) readInput(c *wire.Conn, ioState *jobIO, cancel context.CancelFunc) {
+	for {
+		var ev model.Event
+		if e := c.Read(&ev); e != nil {
+			if ioState.closeInput() != nil {
+				cancel()
+			}
+			return
+		}
+		switch ev.Kind {
+		case "stdin":
+			data := ev.Bytes
+			if len(data) == 0 && ev.Text != "" {
+				data = []byte(ev.Text)
+			}
+			if len(data) > 0 {
+				if ioState.write(data) != nil {
+					cancel()
+					return
+				}
+			}
+		case "resize":
+			if ev.Rows > 0 && ev.Cols > 0 {
+				ioState.setSize(ev.Rows, ev.Cols)
+			}
+		case "eof":
+			if ioState.closeInput() != nil {
+				cancel()
+				return
+			}
+		}
+	}
 }
 func (s *Server) release(id, ws string) {
 	s.mu.Lock()
@@ -261,30 +490,49 @@ type logStream struct {
 	kind string
 	mu   *sync.Mutex
 	f    *os.File
+	wake func()
+	size *int64
 }
+
+const maxJobLogBytes int64 = 1 << 30
 
 func (w logStream) Write(p []byte) (int, error) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	if int64(len(p)) > maxJobLogBytes-*w.size {
+		w.mu.Unlock()
+		return 0, errors.New("job output exceeded 1 GiB limit")
+	}
 	ev := model.Event{Kind: w.kind}
 	if utf8.Valid(p) {
 		ev.Text = string(p)
 	} else {
 		ev.Bytes = p
 	}
-	if e := wire.Write(w.f, ev); e != nil {
+	e := wire.Write(w.f, ev)
+	if e == nil {
+		*w.size += int64(len(p))
+	}
+	w.mu.Unlock()
+	if e != nil {
 		return 0, e
+	}
+	if w.wake != nil {
+		w.wake()
 	}
 	return len(p), nil
 }
-func (s *Server) run(ctx context.Context, cancel context.CancelFunc, id string, q model.Request, timeout time.Duration) {
+func (s *Server) run(ctx context.Context, cancel context.CancelFunc, id string, q model.Request, timeout time.Duration, ioState *jobIO) {
 	defer cancel()
 	state, code, msg := "failed", 125, ""
 	defer func() {
+		ioState.Close()
 		s.release(id, q.Workspace)
 		if e := s.update(id, state, code, msg); e != nil {
 			fmt.Fprintln(os.Stderr, e)
 		}
+		s.mu.Lock()
+		delete(s.wakers, id)
+		s.mu.Unlock()
 	}()
 	select {
 	case s.slots <- struct{}{}:
@@ -304,9 +552,22 @@ func (s *Server) run(ctx context.Context, cancel context.CancelFunc, id string, 
 	}
 	defer f.Close()
 	mu := &sync.Mutex{}
+	var logBytes int64
 	src := s.base + "/work/" + q.Workspace + "/src"
 	s.update(id, "running", -1, "")
-	code, e = s.runner.Run(ctx, id, src, q.Plan, logStream{"stdout", mu, f}, logStream{"stderr", mu, f})
+	wake := func() { s.wake(id) }
+	code, e = s.runner.Run(ctx, id, src, q.Plan, RunIO{
+		Out:    logStream{"stdout", mu, f, wake, &logBytes},
+		Err:    logStream{"stderr", mu, f, wake, &logBytes},
+		PTY:    q.PTY,
+		Stdin:  q.Stdin || q.PTY,
+		Term:   q.Term,
+		Rows:   q.Rows,
+		Cols:   q.Cols,
+		Attach: ioState.Attach,
+		Detach: ioState.Detach,
+		Size:   ioState.Size,
+	})
 	if ctx.Err() != nil {
 		state = "cancelled"
 		msg = ctx.Err().Error()
@@ -342,6 +603,7 @@ func (s *Server) follow(c *wire.Conn, id string) error {
 	var f *os.File
 	var r *wire.Conn
 	prev := ""
+	wake := s.waker(id)
 	defer func() {
 		if f != nil {
 			f.Close()
@@ -386,7 +648,10 @@ func (s *Server) follow(c *wire.Conn, id string) error {
 		if j.Exit >= 0 {
 			return c.Send(model.Event{Kind: "done", ID: id, Code: j.Exit, Text: j.Error})
 		}
-		time.Sleep(125 * time.Millisecond)
+		select {
+		case <-wake:
+		case <-time.After(125 * time.Millisecond):
+		}
 	}
 }
 func (s *Server) fetch(c *wire.Conn, id string, delta bool) error {

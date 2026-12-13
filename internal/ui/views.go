@@ -134,7 +134,7 @@ func (r *Renderer) Doctor(name string, data json.RawMessage) error {
 	return r.Result(data, func() string {
 		var caps struct {
 			Arch, Version string
-			Delta         bool
+			Delta, PTY    bool
 			Limits        struct{ CPUs, Memory, Slots, Budget, Days, Logs int }
 		}
 		if err := json.Unmarshal(data, &caps); err != nil {
@@ -152,7 +152,11 @@ func (r *Renderer) Doctor(name string, data json.RawMessage) error {
 		if caps.Delta {
 			delta = "Enabled"
 		}
-		rows = append(rows, []string{"Delta downloads", delta})
+		ptyStatus := "Unavailable"
+		if caps.PTY {
+			ptyStatus = "Enabled"
+		}
+		rows = append(rows, []string{"Delta downloads", delta}, []string{"Interactive PTY", ptyStatus})
 		return heading("Server · "+name) + "\n\n" + r.grid(nil, rows)
 	})
 }

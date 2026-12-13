@@ -15,13 +15,15 @@ import (
 	"offload.dev/offload/internal/model"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 const MaxFrame = 32 << 20
 
 type Conn struct {
-	R *bufio.Reader
-	W io.Writer
+	R   *bufio.Reader
+	W   io.Writer
+	wmu sync.Mutex
 	// Progress optionally counts uncompressed file bytes copied, without changing framing.
 	Progress func(int64)
 }
@@ -41,7 +43,11 @@ func Write(w io.Writer, x any) error {
 	_, e = w.Write(b)
 	return e
 }
-func (c *Conn) Send(x any) error { return Write(c.W, x) }
+func (c *Conn) Send(x any) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return Write(c.W, x)
+}
 func (c *Conn) Read(x any) error {
 	var n uint32
 	if e := binary.Read(c.R, binary.BigEndian, &n); e != nil {

@@ -34,15 +34,23 @@ type options struct {
 	ui             *ui.Renderer
 	promptErr      error
 	help           func() string
+	stdin          *bufio.Reader
 	allVersions    bool
 	setupName      string
 	dryRun, submit bool
 	Config
-	dir, server, image, extension, outputDir, memory, timeout   string
-	cpus                                                        int
-	yes, watch, network, overwrite, noFetch, detach, local, dev bool
-	outputs, excludes                                           []string
-	inputs                                                      map[string]string
+	dir, server, image, extension, outputDir, memory, timeout        string
+	cpus                                                             int
+	yes, watch, network, overwrite, noFetch, detach, local, dev, pty bool
+	outputs, excludes                                                []string
+	inputs                                                           map[string]string
+}
+
+func (o *options) stdinReader() *bufio.Reader {
+	if o.stdin == nil {
+		o.stdin = bufio.NewReader(os.Stdin)
+	}
+	return o.stdin
 }
 
 func (o *options) approve(s string) bool {
@@ -54,6 +62,19 @@ func (o *options) approve(s string) bool {
 		o.promptErr = errors.New("approval required in non-interactive mode. Review interactively before using --yes")
 		return false
 	}
+	if o.ui.JSON {
+		o.ui.Event(model.Event{Kind: "prompt", Text: s})
+		line, err := o.stdinReader().ReadString('\n')
+		if err != nil && len(line) == 0 {
+			return false
+		}
+		var ev model.Event
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.Kind == "prompt" {
+			line = ev.Text
+		}
+		ans := strings.TrimSpace(line)
+		return strings.EqualFold(ans, "yes") || strings.EqualFold(ans, "y")
+	}
 	if o.ui.Interactive {
 		var yes bool
 		yes, o.promptErr = o.ui.Confirm(s)
@@ -61,7 +82,7 @@ func (o *options) approve(s string) bool {
 	}
 	fmt.Fprintln(os.Stderr, s)
 	fmt.Fprint(os.Stderr, "Type yes to confirm: ")
-	b, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	b, _ := o.stdinReader().ReadString('\n')
 	return strings.TrimSpace(b) == "yes"
 }
 func (o *options) store() extensions.Store {
@@ -483,6 +504,7 @@ func (o *options) run(args []string) (int, error) {
 		return 125, err
 	}
 	f := flag.NewFlagSet("offload", flag.ContinueOnError)
+	discover := f.Bool("discover", false, "list commands and matching project actions as JSON")
 	var presentation ui.Options
 	f.StringVar(&presentation.Mode, "ui", "", "terminal output: auto, plain or rich")
 	f.BoolVar(&presentation.NonInteractive, "non-interactive", false, "never prompt for input or permissions")
@@ -507,6 +529,7 @@ func (o *options) run(args []string) (int, error) {
 	f.BoolVar(&o.detach, "detach", false, "return on acceptance")
 	f.BoolVar(&o.local, "local", false, "explicitly run a raw command locally")
 	f.BoolVar(&o.noFetch, "no-fetch", false, "skip output download")
+	f.BoolVar(&o.pty, "pty", false, "allocate a remote pseudo-terminal")
 	f.Func("output", "output path or glob=directory/", func(v string) error { o.outputs = append(o.outputs, v); return nil })
 	f.Func("input", "extension input key=value", func(v string) error {
 		k, x, ok := strings.Cut(v, "=")
@@ -570,6 +593,15 @@ func (o *options) run(args []string) (int, error) {
 		return 0, nil
 	}
 	defer o.ui.Stop()
+	if *discover {
+		if len(a) != 0 || len(raw) != 0 || o.local || o.watch || o.submit || o.dryRun || o.dev || o.allVersions || o.pty {
+			return 2, errors.New("use offload --discover [--extension NAME] without a command")
+		}
+		return 0, o.discover()
+	}
+	if o.pty && o.detach {
+		return 2, errors.New("--pty cannot be used with --detach")
+	}
 	if o.watch && (len(a) != 1 || a[0] != "jobs" || len(raw) > 0 || !o.ui.Interactive) {
 		return 2, errors.New("--watch requires offload jobs in an interactive rich terminal")
 	}

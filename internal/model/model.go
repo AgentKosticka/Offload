@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const Version = "1.0.0-beta.2"
+const Version = "1.0.0-beta.3"
 const CompatibilityVersion = "1.0.0"
 const API = "offload.dev/v1"
 const Protocol = 1
@@ -123,6 +123,10 @@ type Request struct {
 	ID, Workspace string
 	Plan          Plan
 	Files         []File
+	PTY           bool   `json:",omitempty"`
+	Stdin         bool   `json:",omitempty"`
+	Term          string `json:",omitempty"`
+	Rows, Cols    uint16 `json:",omitempty"`
 }
 type Job struct {
 	ID, Workspace, State string
@@ -137,5 +141,7 @@ type Event struct {
 	Files []File          `json:"files,omitempty"`
 	Code  int             `json:"code,omitempty"`
 	Bytes []byte          `json:"bytes,omitempty"`
+	Rows  uint16          `json:"rows,omitempty"`
+	Cols  uint16          `json:"cols,omitempty"`
 	Data  json.RawMessage `json:"data,omitempty"`
 }

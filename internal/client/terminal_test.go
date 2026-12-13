@@ -235,3 +235,12 @@ func TestTerminalCatalog(t *testing.T) {
 	}
 
 }
+
+func TestTerminalPTY(t *testing.T) {
+	fakeServer(t)
+	t.Setenv("OFFLOAD_TEST_PTY", "1")
+	out := terminal(t, 0, "--image test -- sh", "init:24x80:xterm-256color", "hello\rexit\r")
+	if !strings.Contains(out, "hello") || !strings.Contains(out, "pty-err") || !strings.Contains(out, "Job completed") {
+		t.Fatal(out)
+	}
+}

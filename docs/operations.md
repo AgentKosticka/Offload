@@ -56,9 +56,11 @@ Replacing or removing an extension clears obsolete managed archives for that nam
 
 ### Editor and script contract
 
+Run `offload --discover --json --non-interactive` from the project root for a read-only JSON inventory. Version 1 returns `commands` (argument tokens, usage, description and required parameters), `installed` names and matching `extensions` with their actions and declared inputs. Check optional `warnings` for detection failures. Use `--extension NAME` to override the selection in `offload.yaml`. Otherwise the CLI uses the same file and plugin detection as execution. Discovery never records trust, scans the upload inventory or contacts a server.
+
 Use `--non-interactive` with `--json` or `--ui=plain` even when an editor gives the CLI a pseudo-terminal. Put Offload flags before the `--` separator.
 
-- For execution and `logs`, `--json` writes one event per line to stdout. Read `kind` and handle `workspace`, `accepted`, `state`, `stdout`, `stderr`, `done` and optional artifact events. Stream chunks can split lines. Decode `bytes` as base64 when present. A zero `code` can be omitted. A successful `done` can precede a download failure, so check the final process exit code.
+- For execution and `logs`, `--json` writes one event per line to stdout. Read `kind` and handle `workspace`, `accepted`, `state`, `stdout`, `stderr`, `done` and optional artifact events. Stream chunks can split lines. Decode `bytes` as base64 when present. A zero `code` can be omitted. A successful `done` can precede a download failure, so check the final process exit code. The server caps combined stdout and stderr payload at 1 GiB per job; exceeding it fails the job with exit code 125.
 - For `plan`, `version`, `doctor`, `jobs` and list queries, parse stdout as one complete JSON value. Setup and publishing can also print external tool output. `--json` does not convert those workflows into event streams.
 - Use `--quiet --ui=plain` for separate job stdout and stderr. Existing extension diagnostic mapping still applies. Offload and SSH errors can appear on stderr. For a detached job ID alone, use `--quiet --detach` without `--json`.
 - Check the process status even if no event was emitted. Invalid command arguments can return 2. Infrastructure failures return 125, timeouts 124 and cancellation 130. Worker exit codes pass through.

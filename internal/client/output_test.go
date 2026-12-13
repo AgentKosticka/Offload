@@ -26,7 +26,11 @@ func TestSSHHelper(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	send(model.Event{Kind: "hello", Code: model.Protocol, Data: json.RawMessage(`{"arch":"arm64","delta":true}`)})
+	helloData := `{"arch":"arm64","delta":true}`
+	if os.Getenv("OFFLOAD_TEST_PTY") != "" {
+		helloData = `{"arch":"arm64","delta":true,"pty":true,"stdin":true}`
+	}
+	send(model.Event{Kind: "hello", Code: model.Protocol, Data: json.RawMessage(helloData)})
 	var q model.Request
 	if err := c.Read(&q); err != nil {
 		if err == io.EOF {
@@ -104,6 +108,39 @@ func TestSSHHelper(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 		t.Fatal("no cancel request")
+	}
+	if os.Getenv("OFFLOAD_TEST_PTY") != "" {
+		if q.PTY {
+			send(model.Event{Kind: "stdout", Text: fmt.Sprintf("init:%dx%d:%s\n", q.Rows, q.Cols, q.Term)})
+		}
+		var buf string
+		for {
+			var in model.Event
+			if err := c.Read(&in); err != nil {
+				break
+			}
+			switch in.Kind {
+			case "stdin":
+				text := in.Text
+				if text == "" && len(in.Bytes) > 0 {
+					text = string(in.Bytes)
+				}
+				send(model.Event{Kind: "stdout", Text: text})
+				buf += text
+				if q.PTY && strings.Contains(buf, "exit") {
+					send(model.Event{Kind: "stderr", Text: "pty-err\n"})
+					send(model.Event{Kind: "done", ID: "job1", Code: 0})
+					os.Exit(0)
+				}
+			case "resize":
+				send(model.Event{Kind: "stdout", Text: fmt.Sprintf("resize:%dx%d\n", in.Rows, in.Cols)})
+			case "eof":
+				send(model.Event{Kind: "stderr", Text: "err-end\n"})
+				send(model.Event{Kind: "done", ID: "job1", Code: 0})
+				os.Exit(0)
+			}
+		}
+		os.Exit(0)
 	}
 	send(model.Event{Kind: "stdout", Text: "part"})
 	send(model.Event{Kind: "stderr", Text: "err\n"})
@@ -337,5 +374,51 @@ func TestArgumentHelp(t *testing.T) {
 	code, out, diag, err = capture(t, "--json", "extension", "oops")
 	if code != 2 || out != "" || diag != "" || err == nil || strings.Contains(err.Error(), "DESCRIPTION") {
 		t.Fatal(code, out, diag, err)
+	}
+}
+
+func TestJSONStreamingAndPrompt(t *testing.T) {
+	fakeServer(t)
+	t.Setenv("OFFLOAD_TEST_PTY", "1")
+	t.Setenv("COLUMNS", "100")
+	t.Setenv("LINES", "30")
+	if err := os.WriteFile("offload.yaml", []byte("image: test\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	input, err := os.CreateTemp(t.TempDir(), "json-in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	input.WriteString("{\"kind\":\"prompt\",\"text\":\"yes\"}\n")
+	input.WriteString("{\"kind\":\"resize\",\"rows\":42,\"cols\":132}\n")
+	input.WriteString("{\"kind\":\"stdin\",\"text\":\"hello editor\\n\"}\n")
+	input.WriteString("{\"kind\":\"eof\"}\n")
+	input.Seek(0, 0)
+	defer func(old *os.File) { os.Stdin = old }(os.Stdin)
+	os.Stdin = input
+
+	code, out, diag, err := capture(t, "--json", "--pty", "--", "sh")
+	if code != 0 || err != nil || diag != "" {
+		t.Fatalf("code=%d err=%v diag=%q out=%q", code, err, diag, out)
+	}
+	for _, want := range []string{`"kind":"prompt"`, `"init:30x100:xterm-256color\n"`, `"resize:42x132\n"`, `"hello editor\n"`, `"err-end\n"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %s in %s", want, out)
+		}
+	}
+
+	// Non-PTY piped stdin + separate stdout/stderr.
+	pipeIn, err := os.CreateTemp(t.TempDir(), "pipe-in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipeIn.Close()
+	pipeIn.WriteString("piped-data\n")
+	pipeIn.Seek(0, 0)
+	os.Stdin = pipeIn
+	code, out, diag, err = capture(t, "--quiet", "--image", "test", "--", "cat")
+	if code != 0 || err != nil || out != "piped-data\n" || diag != "err-end\n" {
+		t.Fatalf("code=%d err=%v out=%q diag=%q", code, err, out, diag)
 	}
 }

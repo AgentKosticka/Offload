@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/charmbracelet/x/term"
 	"go.yaml.in/yaml/v3"
 	"offload.dev/offload/internal/extensions"
 	"offload.dev/offload/internal/model"
@@ -12,28 +13,56 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
-func (o *options) project(root *os.Root) error {
+func openProject() (*os.Root, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	cwd, err = filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return nil, err
+	}
+	if home, _ := os.UserHomeDir(); cwd == home || cwd == "/" {
+		return nil, errors.New("select a dedicated working directory")
+	}
+	return os.OpenRoot(cwd)
+}
+
+type projectConfig struct {
+	Image, Extension string
+	Inputs           map[string]string
+	Exclude          []string
+}
+
+// Keep reading project metadata separate from approving and applying it.
+func readProject(root *os.Root) (projectConfig, []byte, error) {
+	var cfg projectConfig
 	i, e := root.Lstat("offload.yaml")
 	if os.IsNotExist(e) {
-		return nil
+		return cfg, nil, nil
 	}
 	if e != nil || !i.Mode().IsRegular() || i.Size() > 1<<20 {
-		return errors.New("invalid project configuration")
+		return cfg, nil, errors.New("invalid project configuration")
 	}
 	b, e := root.ReadFile("offload.yaml")
 	if e != nil {
-		return e
+		return cfg, nil, e
 	}
-	var cfg struct {
-		Image, Extension string
-		Inputs           map[string]string
-		Exclude          []string
-	}
-	if e = yaml.Unmarshal(b, &cfg); e != nil {
+	e = yaml.Unmarshal(b, &cfg)
+	return cfg, b, e
+}
+
+func (o *options) project(root *os.Root) error {
+	cfg, b, e := readProject(root)
+	if e != nil || b == nil {
 		return e
 	}
 	if o.Trust[root.Name()] != model.Hash(b) {
@@ -108,18 +137,7 @@ func (o *options) execute(a, raw []string) (int, error) {
 	var root *os.Root
 	var start = time.Now()
 	if req.Op == "run" {
-		cwd, e := os.Getwd()
-		if e != nil {
-			return 125, e
-		}
-		cwd, e = filepath.EvalSymlinks(cwd)
-		if e != nil {
-			return 125, e
-		}
-		if home, _ := os.UserHomeDir(); cwd == home || cwd == "/" {
-			return 125, errors.New("select a dedicated working directory")
-		}
-		root, e = os.OpenRoot(cwd)
+		root, e = openProject()
 		if e != nil {
 			return 125, e
 		}
@@ -181,7 +199,7 @@ func (o *options) execute(a, raw []string) (int, error) {
 			return 2, e
 		}
 		req.Plan = p
-		req.Workspace = model.Key(cwd, p.Extension, p.Environment.Image)
+		req.Workspace = model.Key(root.Name(), p.Extension, p.Environment.Image)
 		o.ui.Start("Scanning workspace", 0)
 		req.Files, e = workspace.Scan(root, append(exclude, o.excludes...), o.dir+"/inventory/"+req.Workspace)
 		o.ui.Stop()
@@ -190,6 +208,33 @@ func (o *options) execute(a, raw []string) (int, error) {
 		}
 		if preview {
 			return 0, o.ui.Plan(req)
+		}
+		var serverCaps struct {
+			PTY, Stdin bool
+		}
+		_ = json.Unmarshal(caps, &serverCaps)
+		if !o.detach {
+			isTTY := term.IsTerminal(os.Stdin.Fd()) && term.IsTerminal(os.Stdout.Fd()) && os.Getenv("TERM") != "dumb"
+			ci := strings.ToLower(os.Getenv("CI"))
+			inCI := ci != "" && ci != "false" && ci != "0"
+			if o.pty {
+				if !serverCaps.PTY {
+					return 125, errors.New("server does not support PTY")
+				}
+				req.PTY = true
+			} else if isTTY && !inCI && !o.ui.NonInteractive && !o.ui.JSON && o.ui.Mode != "plain" && serverCaps.PTY {
+				req.PTY = true
+			}
+			if req.PTY {
+				req.Term = os.Getenv("TERM")
+				if req.Term == "" {
+					req.Term = "xterm-256color"
+				}
+				req.Rows, req.Cols = terminalSize()
+				req.Stdin = true
+			} else if serverCaps.Stdin && (o.ui.JSON || !isCharDevice(os.Stdin) || !o.ui.NonInteractive) {
+				req.Stdin = true
+			}
 		}
 		action := "Run"
 		if len(a) > 0 {
@@ -204,6 +249,35 @@ func (o *options) execute(a, raw []string) (int, error) {
 	var id string
 	var syncCount int
 	var bytes int64
+	var rawMu sync.Mutex
+	var rawState *term.State
+	restoreTTY := func() {
+		rawMu.Lock()
+		st := rawState
+		rawState = nil
+		rawMu.Unlock()
+		if st != nil {
+			_ = term.Restore(os.Stdin.Fd(), st)
+		}
+	}
+	defer restoreTTY()
+	var inputStarted bool
+	var done chan struct{}
+	startPTYInput := func() {
+		if inputStarted || !req.PTY || o.ui.JSON || done == nil {
+			return
+		}
+		inputStarted = true
+		o.ui.Stream(true)
+		if term.IsTerminal(os.Stdin.Fd()) {
+			if st, err := term.MakeRaw(os.Stdin.Fd()); err == nil {
+				rawMu.Lock()
+				rawState = st
+				rawMu.Unlock()
+			}
+		}
+		go o.streamRawInput(s, done, false)
+	}
 	for {
 		var ev model.Event
 		if e = s.Read(&ev); e != nil {
@@ -242,7 +316,7 @@ func (o *options) execute(a, raw []string) (int, error) {
 			ch := make(chan os.Signal, 1)
 			signal.Notify(ch, os.Interrupt)
 			defer signal.Stop(ch)
-			done := make(chan struct{})
+			done = make(chan struct{})
 			defer close(done)
 			go func(jobID string) {
 				select {
@@ -257,11 +331,26 @@ func (o *options) execute(a, raw []string) (int, error) {
 				}
 			}(id)
 			o.ui.Accepted(ev, syncCount, bytes, time.Since(start))
+			if req.Stdin {
+				if o.ui.JSON {
+					go o.streamJSONInput(s, done)
+				} else if req.PTY {
+					go streamResize(s, done)
+				} else {
+					go o.streamRawInput(s, done, true)
+				}
+			}
+		case "state":
+			if ev.Text == "running" && req.PTY && !o.ui.JSON {
+				startPTYInput()
+			}
+			o.ui.Event(ev)
 		case "stdout", "stderr":
 			if o.ui.JSON {
 				o.ui.Event(ev)
 				continue
 			}
+			startPTYInput()
 			w := os.Stdout
 			if ev.Kind == "stderr" {
 				w = os.Stderr
@@ -275,11 +364,15 @@ func (o *options) execute(a, raw []string) (int, error) {
 				ev.Text = plugin.Diagnostic(ev.Text)
 				ev.Text = strings.ReplaceAll(ev.Text, "/workspace/", root.Name()+"/")
 			}
+			if ev.Kind == "stderr" && rawState != nil && ev.Text != "" {
+				ev.Text = normalizeCRLF(ev.Text)
+			}
 			if ev.Text != "" {
 				o.ui.Stream(strings.HasSuffix(ev.Text, "\n"))
 			}
 			fmt.Fprint(w, ev.Text)
 		case "done":
+			restoreTTY()
 			if len(ev.Data) > 0 {
 				if req.Op == "jobs" {
 					return ev.Code, o.ui.Jobs(ev.Data)
@@ -295,6 +388,110 @@ func (o *options) execute(a, raw []string) (int, error) {
 			return ev.Code, nil
 		default:
 			o.ui.Event(ev)
+		}
+	}
+}
+
+func terminalSize() (uint16, uint16) {
+	if w, h, err := term.GetSize(os.Stdout.Fd()); err == nil && w > 0 && h > 0 {
+		return uint16(h), uint16(w)
+	}
+	cols, _ := strconv.Atoi(os.Getenv("COLUMNS"))
+	rows, _ := strconv.Atoi(os.Getenv("LINES"))
+	if rows <= 0 {
+		rows = 24
+	}
+	if cols <= 0 {
+		cols = 80
+	}
+	return uint16(rows), uint16(cols)
+}
+
+func isCharDevice(f *os.File) bool {
+	st, err := f.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}
+
+func normalizeCRLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\n", "\r\n")
+}
+
+func streamResize(s *session, done <-chan struct{}) {
+	winch := make(chan os.Signal, 1)
+	signal.Notify(winch, syscall.SIGWINCH)
+	defer signal.Stop(winch)
+	for {
+		select {
+		case <-winch:
+			r, c := terminalSize()
+			if s.Send(model.Event{Kind: "resize", Rows: r, Cols: c}) != nil {
+				return
+			}
+		case <-done:
+			return
+		}
+	}
+}
+
+func (o *options) streamRawInput(s *session, done <-chan struct{}, sendEOF bool) {
+	r := o.stdinReader()
+	buf := make([]byte, 4096)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			chunk := make([]byte, n)
+			copy(chunk, buf[:n])
+			ev := model.Event{Kind: "stdin"}
+			if utf8.Valid(chunk) {
+				ev.Text = string(chunk)
+			} else {
+				ev.Bytes = chunk
+			}
+			if s.Send(ev) != nil {
+				return
+			}
+		}
+		if err != nil {
+			if sendEOF {
+				_ = s.Send(model.Event{Kind: "eof"})
+			}
+			return
+		}
+	}
+}
+
+func (o *options) streamJSONInput(s *session, done <-chan struct{}) {
+	r := o.stdinReader()
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			var ev model.Event
+			if json.Unmarshal(line, &ev) == nil {
+				switch ev.Kind {
+				case "stdin", "resize", "eof":
+					if s.Send(ev) != nil {
+						return
+					}
+					if ev.Kind == "eof" {
+						return
+					}
+				}
+			}
+		}
+		if err != nil {
+			_ = s.Send(model.Event{Kind: "eof"})
+			return
 		}
 	}
 }

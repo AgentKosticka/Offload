@@ -31,8 +31,9 @@ type Permissions struct {
 	ArtifactWrite []string `yaml:"artifactWrite" json:"artifactWrite"`
 }
 type Input struct {
-	Type, Default string
-	Choices       []string
+	Type    string   `json:"type"`
+	Default string   `json:"default"`
+	Choices []string `json:"choices,omitempty"`
 }
 type Action struct {
 	Steps     []model.Step     `json:"steps"`

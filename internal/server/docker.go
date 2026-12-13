@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/creack/pty"
 	"io"
 	"offload.dev/offload/internal/model"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -16,7 +18,30 @@ import (
 	"time"
 )
 
+var safeTerm = regexp.MustCompile("^[a-zA-Z0-9_.+-]{1,64}$")
+
 type Docker struct{ Base string }
+
+type drainingWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (w *drainingWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return len(p), nil
+	}
+	n, err := w.w.Write(p)
+	if err != nil {
+		w.err = err
+		return len(p), nil
+	}
+	if n != len(p) {
+		w.err = io.ErrShortWrite
+		return len(p), nil
+	}
+	return n, nil
+}
 
 func (l Limits) resolve(p *model.Plan) (time.Duration, error) {
 	r := &p.Resources
@@ -46,7 +71,7 @@ func (d Docker) Cleanup(id string) error {
 	}
 	return nil
 }
-func (d Docker) Run(ctx context.Context, id, src string, p model.Plan, out, errw io.Writer) (int, error) {
+func (d Docker) Run(ctx context.Context, id, src string, p model.Plan, ioOpts RunIO) (int, error) {
 	a := []string{"run", "--rm", "--name", "offload-" + id, "--user=0:0", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512", "--network=" + p.Network, "--cpus=" + strconv.Itoa(p.Resources.CPUs), "--memory=" + strings.TrimSuffix(p.Resources.Memory, "GiB") + "g", "--mount", "type=bind,src=" + src + ",dst=/workspace"}
 	for k, v := range p.Environment.Env {
 		a = append(a, "--env", k+"="+v)
@@ -64,12 +89,87 @@ func (d Docker) Run(ctx context.Context, id, src string, p model.Plan, out, errw
 		if ctx.Err() != nil {
 			return 130, ctx.Err()
 		}
-		args := append(append([]string{}, a...), "--workdir", filepath.Join("/workspace", s.Dir), "--entrypoint", s.Argv[0], p.Environment.Image)
+		args := append([]string{}, a...)
+		if ioOpts.PTY {
+			args = append(args, "-i", "-t")
+			if _, hasTerm := p.Environment.Env["TERM"]; !hasTerm && safeTerm.MatchString(ioOpts.Term) {
+				args = append(args, "--env", "TERM="+ioOpts.Term)
+			}
+		} else if ioOpts.Stdin && ioOpts.Attach != nil {
+			args = append(args, "-i")
+		}
+		args = append(args, "--workdir", filepath.Join("/workspace", s.Dir), "--entrypoint", s.Argv[0], p.Environment.Image)
 		cmd := exec.CommandContext(ctx, "docker", append(args, s.Argv[1:]...)...)
-		cmd.Stdout = out
-		cmd.Stderr = errw
 		cmd.WaitDelay = 3 * time.Second
-		e := cmd.Run()
+		var e error
+		if ioOpts.PTY {
+			rows, cols := ioOpts.Rows, ioOpts.Cols
+			if ioOpts.Size != nil {
+				if r, c := ioOpts.Size(); r > 0 && c > 0 {
+					rows, cols = r, c
+				}
+			}
+			if rows == 0 {
+				rows = 24
+			}
+			if cols == 0 {
+				cols = 80
+			}
+			var ptmx *os.File
+			ptmx, e = pty.StartWithSize(cmd, &pty.Winsize{Rows: rows, Cols: cols})
+			if e != nil {
+				return 125, e
+			}
+			doneOut := make(chan struct{})
+			out := &drainingWriter{w: ioOpts.Out}
+			go func() {
+				defer close(doneOut)
+				_, _ = io.Copy(out, ptmx)
+			}()
+			if ioOpts.Attach != nil {
+				ioOpts.Attach(ptmx, func(r, c uint16) {
+					_ = pty.Setsize(ptmx, &pty.Winsize{Rows: r, Cols: c})
+				}, true)
+			}
+			e = cmd.Wait()
+			if ioOpts.Detach != nil {
+				ioOpts.Detach()
+			}
+			select {
+			case <-doneOut:
+			case <-time.After(2 * time.Second):
+				_ = ptmx.Close()
+				<-doneOut
+			}
+			_ = ptmx.Close()
+			if e == nil && out.err != nil {
+				e = out.err
+			}
+		} else if ioOpts.Stdin && ioOpts.Attach != nil {
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				return 125, err
+			}
+			cmd.Stdin = pr
+			cmd.Stdout = ioOpts.Out
+			cmd.Stderr = ioOpts.Err
+			if e = cmd.Start(); e != nil {
+				_ = pr.Close()
+				_ = pw.Close()
+				return 125, e
+			}
+			_ = pr.Close()
+			ioOpts.Attach(pw, nil, false)
+			e = cmd.Wait()
+			if ioOpts.Detach != nil {
+				ioOpts.Detach()
+			}
+			_ = pw.Close()
+		} else {
+			cmd.Stdout = ioOpts.Out
+			cmd.Stderr = ioOpts.Err
+			e = cmd.Run()
+		}
 		if ctx.Err() != nil {
 			d.Cleanup(id)
 			return 130, ctx.Err()
