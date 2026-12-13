@@ -2,7 +2,7 @@
 
 ## Guided setup
 
-Run `offload setup user@host [--name lab]` with a dedicated SSH account and Bash. Verify the SSH host key when prompted. Setup requires a systemd user session, cgroup v2 and 65536 subordinate UIDs and GIDs. It can install missing apt prerequisites with sudo, enable lingering and install digest-checked Docker tools in the account. Administrators may need to delegate cpu, memory and pids or enable rootless namespaces. Rerun after correcting prerequisites. Use `--yes` only with an already verified SSH host.
+Run `offload setup` in an interactive terminal or supply the destination directly with `offload setup user@host [--name lab]`. Use a dedicated SSH account and Bash. The wizard lets you keep the previous default. Supplying the destination directly makes the new server the default. The review defaults to Cancel. After approval, SSH takes over the terminal for any host key or sudo questions. Verify the SSH host key when prompted. Setup requires a systemd user session, cgroup v2 and 65536 subordinate UIDs and GIDs. It can install missing apt prerequisites with sudo, enable lingering and install digest-checked Docker tools in the account. Administrators may need to delegate cpu, memory and pids or enable rootless namespaces. Rerun after correcting prerequisites. Use `--yes` only with an already verified SSH host.
 
 ## Manual preparation
 
@@ -21,6 +21,47 @@ Set limits in `~/offload/.env` and run `docker compose up -d` from that director
 Storage maintenance runs hourly when idle. Least recently used workspaces, job outputs and caches are eligible for removal under storage pressure. Docker images and layers are managed separately by the operator. Monitor free space. A busy worker can fill storage before the next cleanup.
 
 Use `offload workspace list`, `offload workspace remove ID`, `offload cache list` and `offload cache prune`. Removal discards remote data. Preserve required outputs first. `docker compose down` stops the controller and leaves persistent files in place. Only stop after workers finish.
+
+## Terminal and automation
+
+The `--ui` flag overrides `OFFLOAD_UI`. Both accept `auto`, `rich` or `plain`.
+
+| Option | Behavior |
+| --- | --- |
+| `--ui=auto` (default) | Use rich output when stdin, stdout and stderr are terminals. Use plain output for pipes, redirection, `TERM=dumb` and CI. |
+| `--ui=rich` | Request human-readable output. Without a usable terminal, render a static summary without colors, animations or interactive forms. |
+| `--ui=plain` | Preserve traditional output, including indented JSON for records and lists. Existing text confirmations still apply. |
+| `--non-interactive` | Never ask for input. A missing required argument or unapproved operation fails. Use this independently of the output mode. |
+| `--json` | Disable the rich interface and use the existing machine output for that command. |
+| `--quiet` | Disable the rich interface and suppress execution progress. With `--json`, JSON events still take priority. |
+
+A nonempty `NO_COLOR` disables color. Forms and live progress still use terminal controls. Use `--ui=plain` for escape-free Offload output. The client treats a nonempty `CI` other than `false` or `0` as non-interactive. `--yes` explicitly accepts permissions, including trust in project configuration. Use it only after review. Local passthrough (`--local -- COMMAND`) preserves the child process's own terminal input, output and exit behavior.
+
+### Interactive commands
+
+- `offload server` or `offload server default` selects a configured default. `server list` reads local configuration. Use `doctor` to verify connectivity and inspect limits.
+- `offload init` offers installed extensions and an optional worker image. `init --image IMAGE` creates the file directly.
+- `offload extension search` opens the catalog with one row per extension, sorted by semantic version. Press `/` to filter, then Enter to inspect an entry or select an older release. Use `extension search TEXT` for a result table or `extension install` to choose a version and review its permissions.
+- Append `--help` to a command group, such as `offload server --help`, to see its supported arguments. Invalid command syntax returns exit code 2 with help on stderr. JSON mode keeps these diagnostics brief.
+- `offload jobs --watch` refreshes through a new SSH request every three seconds after the last result. Use ↑ and ↓ to select, Enter to leave the monitor and follow logs, or q to close without cancelling a job.
+- During execution, progress appears on stderr. Transfer bars count uncompressed bytes. Once job output starts, the client stops redrawing the line. Ctrl+C requests cancellation of a foreground submission.
+
+### Extension storage and rollback
+
+`offload extension search [TEXT]` and `extension install NAME` use the highest semantic version in the signed catalog, including prereleases. Use `extension search [TEXT] --all-versions` to include older entries, including in JSON output. `extension install NAME@VERSION` selects an exact release. A later `extension update NAME` checks the newest release and never automatically downgrades a catalog install.
+
+Rich `extension list` and `extension info NAME` check for newer versions from the same catalog extension ID. A failed check displays a notice and leaves the installed information available. The HTTP check has a three-second timeout. Plain and JSON list and info queries stay local. Development links and direct packages keep their original update sources.
+
+Replacing or removing an extension clears obsolete managed archives for that name. Offload keeps a receipt for the previous installation. `extension rollback NAME` retrieves that release again and checks its recorded SHA256 before switching. If the release is unavailable or changed, the current installation remains active. A development link points to a working directory, so restoring the link cannot recover earlier edits. Removing the extension also removes its rollback receipt.
+
+### Editor and script contract
+
+Use `--non-interactive` with `--json` or `--ui=plain` even when an editor gives the CLI a pseudo-terminal. Put Offload flags before the `--` separator.
+
+- For execution and `logs`, `--json` writes one event per line to stdout. Read `kind` and handle `workspace`, `accepted`, `state`, `stdout`, `stderr`, `done` and optional artifact events. Stream chunks can split lines. Decode `bytes` as base64 when present. A zero `code` can be omitted. A successful `done` can precede a download failure, so check the final process exit code.
+- For `plan`, `version`, `doctor`, `jobs` and list queries, parse stdout as one complete JSON value. Setup and publishing can also print external tool output. `--json` does not convert those workflows into event streams.
+- Use `--quiet --ui=plain` for separate job stdout and stderr. Existing extension diagnostic mapping still applies. Offload and SSH errors can appear on stderr. For a detached job ID alone, use `--quiet --detach` without `--json`.
+- Check the process status even if no event was emitted. Invalid command arguments can return 2. Infrastructure failures return 125, timeouts 124 and cancellation 130. Worker exit codes pass through.
 
 ## Client reference
 

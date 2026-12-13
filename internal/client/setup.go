@@ -80,7 +80,7 @@ var bootstrapScript string
 
 const rootlessEnv = `export PATH="$HOME/.local/share/offload-tools/bin:$PATH"; unset DOCKER_CONTEXT; export DOCKER_HOST="unix://${XDG_RUNTIME_DIR:?No systemd login session}/docker.sock"; `
 
-func (o *options) onboard(target, name string) error {
+func (o *options) onboard(target, name string, makeDefault bool) error {
 	if _, e := ssh(target, "true"); e != nil {
 		return e
 	}
@@ -104,7 +104,11 @@ func (o *options) onboard(target, name string) error {
 	if !model.Image.MatchString(image) {
 		return fmt.Errorf("invalid image")
 	}
-	if !o.approve(fmt.Sprintf("Set up %q at %s and make it the default?\nChecks rootless Docker. If needed, installs user-local Docker tools and uses sudo for apt prerequisites and login lingering. Deploys %s under ~/offload.", name, target, image)) {
+	review := fmt.Sprintf("Set up %q at %s and make it the default?\nChecks rootless Docker. If needed, installs user-local Docker tools and uses sudo for apt prerequisites and login lingering. Deploys %s under ~/offload.", name, target, image)
+	if o.ui.Interactive {
+		review = o.ui.SetupReview(name, target, image, makeDefault)
+	}
+	if !o.approve(review) {
 		return fmt.Errorf("declined")
 	}
 	script := "bash -c '" + strings.ReplaceAll(bootstrapScript, "'", "'\\''") + "'"
@@ -112,7 +116,7 @@ func (o *options) onboard(target, name string) error {
 	if e != nil {
 		return e
 	}
-	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 && !o.yes {
+	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 && !o.yes && !o.ui.NonInteractive {
 		for i, arg := range check.Args {
 			switch arg {
 			case "-T":
@@ -127,23 +131,37 @@ func (o *options) onboard(target, name string) error {
 	}
 	check.Stdout = os.Stderr
 	check.Stderr = os.Stderr
+	o.ui.Header("Setting up " + name)
+	ready := o.ui.Stage("SSH and rootless Docker prerequisites")
 	if e = check.Run(); e != nil {
 		return fmt.Errorf("prerequisite check failed. Verify key-based SSH to %s, then retry: %w", target, e)
 	}
+	ready()
+	deployed := o.ui.Stage("Deploy server")
 	if e = setup(target, image, o.image == ""); e != nil {
 		return fmt.Errorf("server deployment failed: %w", e)
 	}
+	deployed()
 	o.server = name
 	o.Servers[name] = target
+	o.ui.Start("Verifying connection", 0)
 	s, e := o.connect()
+	o.ui.Stop()
 	if e != nil {
 		return e
 	}
 	defer s.close()
-	o.Default = name
+	if makeDefault {
+		o.Default = name
+	}
 	if e = o.save(); e != nil {
 		return e
 	}
-	fmt.Fprintf(os.Stderr, "Connected to %s. Try offload extension search or offload --image debian:bookworm-slim -- uname -m\n", name)
-	return display(s.hello.Data)
+	if o.ui.Rich {
+		o.ui.Success("Connected to " + name + " and saved configuration")
+		o.ui.Notice("Next  ·  offload extension search")
+	} else {
+		fmt.Fprintf(os.Stderr, "Connected to %s. Try offload extension search or offload --image debian:bookworm-slim -- uname -m\n", name)
+	}
+	return o.ui.Doctor(name, s.hello.Data)
 }

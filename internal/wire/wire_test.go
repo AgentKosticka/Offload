@@ -41,12 +41,25 @@ func TestTransfer(t *testing.T) {
 	f := model.File{Path: p, Hash: model.Hash(data), Size: int64(len(data))}
 	var b bytes.Buffer
 	c := New(&b, &b)
+	var copied int64
+	c.Progress = func(n int64) { copied += n }
 	if e := c.Upload(src, []model.File{f}); e != nil {
 		t.Fatal(e)
 	}
+	if copied != f.Size {
+		t.Fatal("upload count", copied)
+	}
+	copied = 0
 	orig := bytes.Clone(b.Bytes())
+	var plain bytes.Buffer
+	if err := New(&plain, &plain).Upload(src, []model.File{f}); err != nil || !bytes.Equal(plain.Bytes(), orig) {
+		t.Fatal("progress changed wire bytes", err)
+	}
 	if e := c.Receive(dst, []model.File{f}, false); e != nil {
 		t.Fatal(e)
+	}
+	if copied != f.Size {
+		t.Fatal("download count", copied)
 	}
 	got, _ := dst.ReadFile(p)
 	if !bytes.Equal(got, data) {

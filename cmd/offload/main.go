@@ -9,7 +9,7 @@ import (
 func main() {
 	code, e := client.Main(os.Args[1:])
 	if e != nil {
-		fmt.Fprintln(os.Stderr, "offload:", e)
+		fmt.Fprintln(os.Stderr, e)
 		if code == 0 {
 			code = 125
 		}

@@ -22,9 +22,11 @@ const MaxFrame = 32 << 20
 type Conn struct {
 	R *bufio.Reader
 	W io.Writer
+	// Progress optionally counts uncompressed file bytes copied, without changing framing.
+	Progress func(int64)
 }
 
-func New(r io.Reader, w io.Writer) *Conn { return &Conn{bufio.NewReaderSize(r, 65536), w} }
+func New(r io.Reader, w io.Writer) *Conn { return &Conn{R: bufio.NewReaderSize(r, 65536), W: w} }
 func Write(w io.Writer, x any) error {
 	b, e := json.Marshal(x)
 	if e != nil {
@@ -54,6 +56,21 @@ func (c *Conn) Read(x any) error {
 	}
 	return json.Unmarshal(b, x)
 }
+
+type counter func(int64)
+
+func (count counter) Write(p []byte) (int, error) {
+	count(int64(len(p)))
+	return len(p), nil
+}
+
+func (c *Conn) track(w io.Writer) io.Writer {
+	if c.Progress == nil {
+		return w
+	}
+	return io.MultiWriter(w, counter(c.Progress))
+}
+
 func (c *Conn) Upload(root *os.Root, files []model.File) error {
 	z, _ := gzip.NewWriterLevel(c.W, gzip.BestSpeed)
 	for _, f := range files {
@@ -64,7 +81,7 @@ func (c *Conn) Upload(root *os.Root, files []model.File) error {
 		if e != nil {
 			return e
 		}
-		_, e = io.CopyN(z, r, f.Size)
+		_, e = io.CopyN(c.track(z), r, f.Size)
 		r.Close()
 		if e != nil {
 			return e
@@ -98,7 +115,7 @@ func (c *Conn) Receive(root *os.Root, files []model.File, byHash bool) error {
 			return e
 		}
 		h := sha256.New()
-		_, e = io.CopyN(io.MultiWriter(w, h), z, f.Size)
+		_, e = io.CopyN(c.track(io.MultiWriter(w, h)), z, f.Size)
 		if ce := w.Close(); e == nil {
 			e = ce
 		}

@@ -34,6 +34,7 @@ func command(dir string, input []byte, tool string, args ...string) (string, err
 }
 
 func (o *options) publish(dir string) error {
+	o.ui.Start("Checking extension and fixtures", 0)
 	p, e := extensions.Directory(dir, false)
 	if e != nil {
 		return e
@@ -59,14 +60,26 @@ func (o *options) publish(dir string) error {
 		return e
 	}
 	tag := "v" + meta.Version
-	fmt.Fprintf(os.Stderr, "Validated %s %s (%d bytes, SHA256 %s)\n", meta.ID, tag, len(archive), model.Hash(archive))
+	o.ui.Stop()
+	msg := fmt.Sprintf("Validated %s %s (%d bytes, SHA256 %s)", meta.ID, tag, len(archive), model.Hash(archive))
+	if o.ui.Rich {
+		o.ui.Success(msg)
+	} else {
+		fmt.Fprintln(os.Stderr, msg)
+	}
 	if o.dryRun {
-		fmt.Fprintln(os.Stderr, "Dry run complete. No signing key, GitHub release or catalog submission created.")
+		const dry = "Dry run complete. No signing key, GitHub release or catalog submission created."
+		if o.ui.Rich {
+			o.ui.Notice(dry)
+		} else {
+			fmt.Fprintln(os.Stderr, dry)
+		}
 		return nil
 	}
 	if _, e = exec.LookPath("gh"); e != nil {
 		return fmt.Errorf("install GitHub CLI and run gh auth login")
 	}
+	o.ui.Start("Checking release and repository", 0)
 	git := func(args ...string) (string, error) { return command(dir, nil, "git", args...) }
 	gh := func(args ...string) (string, error) { return command(dir, nil, "gh", args...) }
 	dirty, e := git("status", "--porcelain")
@@ -100,6 +113,7 @@ func (o *options) publish(dir string) error {
 	if !o.approve(fmt.Sprintf("%s for %s at %s (%s)?", action, repo, head[:12], tag)) {
 		return fmt.Errorf("declined")
 	}
+	o.ui.Start("Publishing "+tag, 0)
 	tmp, e := os.MkdirTemp("", "offload-release-")
 	if e != nil {
 		return e
@@ -142,6 +156,8 @@ func (o *options) publish(dir string) error {
 			return e
 		}
 	}
+	o.ui.Stop()
+	o.ui.Success("Release available  " + tag)
 	fmt.Printf("https://github.com/%s/releases/tag/%s\nInstall with offload extension install github:%s\n", repo, tag, repo)
 	if o.submit {
 		if e = submitCatalog(item); e != nil {

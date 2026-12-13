@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,14 +89,19 @@ func (o *options) execute(a, raw []string) (int, error) {
 	var e error
 	var caps json.RawMessage
 	if !preview {
-		s, e = o.connect()
+		o.ui.Start("Connecting to "+o.server, 0)
+		s, e = o.connectContext(context.Background(), os.Stderr, req.Op == "run" && !o.detach)
+		o.ui.Stop()
 		if e != nil {
 			return 125, e
 		}
 		defer s.close()
 		caps = s.hello.Data
+		if req.Op == "logs" {
+			o.ui.Header("Logs · " + req.ID)
+		}
 		if req.Op == "doctor" {
-			return 0, display(caps)
+			return 0, o.ui.Doctor(o.server, caps)
 		}
 	}
 	var plugin extensions.Package
@@ -176,14 +182,21 @@ func (o *options) execute(a, raw []string) (int, error) {
 		}
 		req.Plan = p
 		req.Workspace = model.Key(cwd, p.Extension, p.Environment.Image)
+		o.ui.Start("Scanning workspace", 0)
 		req.Files, e = workspace.Scan(root, append(exclude, o.excludes...), o.dir+"/inventory/"+req.Workspace)
+		o.ui.Stop()
 		if e != nil {
 			return 125, e
 		}
 		if preview {
-			return 0, display(req)
+			return 0, o.ui.Plan(req)
 		}
-		o.info(model.Event{Kind: "workspace", ID: req.Workspace, Text: o.server + " " + p.Environment.Image + " network=" + p.Network})
+		action := "Run"
+		if len(a) > 0 {
+			action = a[0]
+		}
+		o.ui.Run(o.server, action, req)
+		o.ui.Start("Synchronizing workspace", 0)
 	}
 	if e = s.Send(req); e != nil {
 		return 125, e
@@ -212,14 +225,16 @@ func (o *options) execute(a, raw []string) (int, error) {
 				bytes += f.Size
 			}
 			syncCount = len(ev.Files)
+			s.Progress = o.ui.Start("Uploading workspace", bytes)
 			if e = s.Upload(root, ev.Files); e != nil {
 				return 125, e
 			}
+			o.ui.Start("Applying workspace", 0)
 		case "accepted":
-			ev.Text = fmt.Sprintf("%d files, %d bytes in %s", syncCount, bytes, time.Since(start).Round(time.Millisecond))
-			o.info(ev)
 			if o.detach {
-				if o.quiet && !o.jsonMode {
+				o.ui.Accepted(ev, syncCount, bytes, time.Since(start))
+				o.ui.Notice("Follow with offload logs " + id)
+				if o.ui.Quiet && !o.ui.JSON {
 					fmt.Println(id)
 				}
 				return 0, nil
@@ -241,9 +256,10 @@ func (o *options) execute(a, raw []string) (int, error) {
 				case <-done:
 				}
 			}(id)
+			o.ui.Accepted(ev, syncCount, bytes, time.Since(start))
 		case "stdout", "stderr":
-			if o.jsonMode {
-				o.info(ev)
+			if o.ui.JSON {
+				o.ui.Event(ev)
 				continue
 			}
 			w := os.Stdout
@@ -251,6 +267,7 @@ func (o *options) execute(a, raw []string) (int, error) {
 				w = os.Stderr
 			}
 			if len(ev.Bytes) > 0 {
+				o.ui.Stream(ev.Bytes[len(ev.Bytes)-1] == '\n')
 				w.Write(ev.Bytes)
 				continue
 			}
@@ -258,14 +275,18 @@ func (o *options) execute(a, raw []string) (int, error) {
 				ev.Text = plugin.Diagnostic(ev.Text)
 				ev.Text = strings.ReplaceAll(ev.Text, "/workspace/", root.Name()+"/")
 			}
+			if ev.Text != "" {
+				o.ui.Stream(strings.HasSuffix(ev.Text, "\n"))
+			}
 			fmt.Fprint(w, ev.Text)
 		case "done":
 			if len(ev.Data) > 0 {
-				return ev.Code, display(ev.Data)
+				if req.Op == "jobs" {
+					return ev.Code, o.ui.Jobs(ev.Data)
+				}
+				return ev.Code, o.ui.Display(req.Op, ev.Data)
 			}
-			if o.jsonMode || ev.Text != "" {
-				o.info(ev)
-			}
+			o.ui.Finish(ev, time.Since(start), req.Op == "logs")
 			if req.Op == "run" && ev.Code == 0 && !o.noFetch && len(req.Plan.Artifacts) > 0 {
 				if e = o.fetch(id); e != nil {
 					return 125, e
@@ -273,11 +294,12 @@ func (o *options) execute(a, raw []string) (int, error) {
 			}
 			return ev.Code, nil
 		default:
-			o.info(ev)
+			o.ui.Event(ev)
 		}
 	}
 }
 func (o *options) fetch(id string) error {
+	o.ui.Start("Checking artifacts", 0)
 	s, e := o.connect()
 	if e != nil {
 		return e
@@ -296,11 +318,12 @@ func (o *options) fetch(id string) error {
 	if e = s.Read(&ev); e != nil {
 		return e
 	}
+	o.ui.Stop()
 	if ev.Kind != "artifacts" {
 		return errors.New(ev.Text)
 	}
 	if len(ev.Files) == 0 {
-		o.info(model.Event{Kind: "artifacts", Text: "no matching files"})
+		o.ui.Event(model.Event{Kind: "artifacts", Text: "no matching files"})
 		return nil
 	}
 	dir, e := filepath.Abs(o.outputDir)
@@ -372,6 +395,7 @@ func (o *options) fetch(id string) error {
 		}
 	}
 	ev.Files = needed
+	s.Progress = o.ui.Start("Downloading artifacts", bytes)
 	if e = s.Receive(stage, ev.Files, false); e != nil {
 		return e
 	}
@@ -390,6 +414,6 @@ func (o *options) fetch(id string) error {
 	if e = workspace.Atomic(record, model.JSON(hashes)); e != nil {
 		return e
 	}
-	o.info(model.Event{Kind: "downloaded", ID: id, Text: fmt.Sprintf("%d files, %d bytes", len(ev.Files), bytes)})
+	o.ui.Downloaded(id, ev.Files, bytes)
 	return nil
 }

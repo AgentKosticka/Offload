@@ -2,6 +2,7 @@ package client
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"offload.dev/offload"
 	"offload.dev/offload/internal/extensions"
 	"offload.dev/offload/internal/model"
+	"offload.dev/offload/internal/ui"
 	"offload.dev/offload/internal/wire"
 	"offload.dev/offload/internal/workspace"
 	"os"
@@ -19,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 )
 
 type Config struct {
@@ -28,19 +31,33 @@ type Config struct {
 	Trust                           map[string]string
 }
 type options struct {
+	ui             *ui.Renderer
+	promptErr      error
+	help           func() string
+	allVersions    bool
 	setupName      string
 	dryRun, submit bool
 	Config
-	dir, server, image, extension, outputDir, memory, timeout             string
-	cpus                                                                  int
-	yes, quiet, jsonMode, network, overwrite, noFetch, detach, local, dev bool
-	outputs, excludes                                                     []string
-	inputs                                                                map[string]string
+	dir, server, image, extension, outputDir, memory, timeout   string
+	cpus                                                        int
+	yes, watch, network, overwrite, noFetch, detach, local, dev bool
+	outputs, excludes                                           []string
+	inputs                                                      map[string]string
 }
 
 func (o *options) approve(s string) bool {
+	o.ui.Stop()
 	if o.yes {
 		return true
+	}
+	if o.ui.NonInteractive {
+		o.promptErr = errors.New("approval required in non-interactive mode. Review interactively before using --yes")
+		return false
+	}
+	if o.ui.Interactive {
+		var yes bool
+		yes, o.promptErr = o.ui.Confirm(s)
+		return o.promptErr == nil && yes
 	}
 	fmt.Fprintln(os.Stderr, s)
 	fmt.Fprint(os.Stderr, "Type yes to confirm: ")
@@ -48,29 +65,27 @@ func (o *options) approve(s string) bool {
 	return strings.TrimSpace(b) == "yes"
 }
 func (o *options) store() extensions.Store {
-	return extensions.Store{Dir: o.dir, Index: o.Index, Key: o.IndexKey, Approve: o.approve}
+	s := extensions.Store{Dir: o.dir, Index: o.Index, Key: o.IndexKey, Approve: o.approve}
+	if o.ui.Interactive {
+		s.InstallPrompt = ui.InstallReview
+	}
+	return s
 }
 func (o *options) save() error { return workspace.Atomic(o.dir+"/config.json", model.JSON(o.Config)) }
-func (o *options) info(e model.Event) {
-	if o.jsonMode {
-		fmt.Println(string(model.JSON(e)))
-		return
+func (o *options) result(err error, text string) error {
+	o.ui.Stop()
+	if err == nil {
+		o.ui.Success(text)
 	}
-	if !o.quiet {
-		fmt.Fprintln(os.Stderr, strings.TrimSpace(e.Kind+" "+e.ID+" "+e.Text))
-	}
-}
-func display(x any) error {
-	b, e := json.MarshalIndent(x, "", "  ")
-	if e == nil {
-		fmt.Println(string(b))
-	}
-	return e
+	return err
 }
 
 var targetRE = regexp.MustCompile("^([a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")
 
 func ssh(target, cmd string) (*exec.Cmd, error) {
+	return sshContext(context.Background(), target, cmd)
+}
+func sshContext(ctx context.Context, target, cmd string) (*exec.Cmd, error) {
 	if !strings.HasPrefix(target, "ssh://") {
 		target = "ssh://" + target
 	}
@@ -89,7 +104,7 @@ func ssh(target, cmd string) (*exec.Cmd, error) {
 	if u.Port() != "" {
 		a = append(a, "-p", u.Port())
 	}
-	return exec.Command("ssh", append(a, dest, cmd)...), nil
+	return exec.CommandContext(ctx, "ssh", append(a, dest, cmd)...), nil
 }
 
 type session struct {
@@ -107,15 +122,24 @@ func (s *session) close() {
 	s.cmd.Wait()
 }
 func (o *options) connect() (*session, error) {
+	return o.connectContext(context.Background(), os.Stderr, false)
+}
+func (o *options) connectContext(ctx context.Context, stderr io.Writer, foregroundJob bool) (*session, error) {
 	dest := o.Servers[o.server]
 	if dest == "" {
 		return nil, errors.New("configure a server with offload setup user@host")
 	}
-	cmd, e := ssh(dest, rootlessEnv+"docker exec -i offload-server offloadd bridge")
+	cmd, e := sshContext(ctx, dest, rootlessEnv+"docker exec -i offload-server offloadd bridge")
 	if e != nil {
 		return nil, e
 	}
-	cmd.Stderr = os.Stderr
+	// The terminal broadcasts Ctrl+C to the whole foreground process group.
+	// Keep the bridge alive while the client requests cancellation over a
+	// second connection and waits for the server's actual exit status.
+	if foregroundJob {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	}
+	cmd.Stderr = stderr
 	r, e := cmd.StdoutPipe()
 	if e != nil {
 		return nil, e
@@ -141,18 +165,23 @@ func (o *options) connect() (*session, error) {
 func (o *options) admin(a []string) error {
 	switch a[0] {
 	case "setup":
-		if len(a) != 2 {
-			return errors.New("setup USER@HOST [--name NAME]")
+		if len(a) == 1 && o.ui.Interactive && !o.yes {
+			var target string
+			makeDefault := true
+			if err := o.ui.Setup(&target, &o.setupName, &makeDefault, func(s string) error {
+				_, err := ssh(s, "true")
+				return err
+			}); err != nil {
+				return err
+			}
+			return o.onboard(target, o.setupName, makeDefault)
 		}
-		return o.onboard(a[1], o.setupName)
+		return o.onboard(a[1], o.setupName, true)
 	case "version":
-		return display(map[string]any{"core": model.Version, "protocol": model.Protocol, "extensions": model.API})
+		return o.ui.Display("Version", map[string]any{"core": model.Version, "protocol": model.Protocol, "extensions": model.API})
 	case "config":
 		if len(a) == 1 || a[1] == "show" {
-			return display(o.Config)
-		}
-		if len(a) != 4 || a[1] != "set" {
-			return errors.New("config set image|index|index-key VALUE")
+			return o.ui.Display("Configuration", o.Config)
 		}
 		switch a[2] {
 		case "image":
@@ -164,24 +193,25 @@ func (o *options) admin(a []string) error {
 		default:
 			return errors.New("unknown setting")
 		}
-		return o.save()
+		return o.result(o.save(), "Saved "+a[2])
 	case "server":
-		if len(a) == 2 && a[1] == "list" {
-			return display(o.Servers)
+		if o.ui.Interactive && !o.yes && (len(a) == 1 || len(a) == 2 && a[1] == "default") {
+			name, err := o.ui.Server(o.Servers, o.Default)
+			if err != nil {
+				return err
+			}
+			a = []string{"server", "default", name}
 		}
-		if len(a) < 3 || !model.Name.MatchString(a[2]) {
-			return errors.New("server add|default|setup|remove NAME [ssh://user@host]")
+		if a[1] == "list" {
+			return o.ui.Servers(o.Servers, o.Default)
 		}
 		n := a[2]
-		if a[1] == "add" && len(a) == 4 {
-			if _, e := ssh(a[3], ""); e != nil {
-				return e
-			}
+		if a[1] == "add" {
 			o.Servers[n] = a[3]
 			if o.Default == "" {
 				o.Default = n
 			}
-			return o.save()
+			return o.result(o.save(), "Added server "+n)
 		}
 		dest := o.Servers[n]
 		if dest == "" {
@@ -206,78 +236,68 @@ func (o *options) admin(a []string) error {
 			if !o.approve("Deploy " + image + " using rootless Compose to " + dest + " in ~/offload?") {
 				return errors.New("declined")
 			}
-			return setup(dest, image, o.image == "")
+			return o.result(setup(dest, image, o.image == ""), "Deployed server "+n)
 		default:
 			return errors.New("unknown server action")
 		}
-		return o.save()
+		return o.result(o.save(), map[string]string{"default": "Default server  ", "remove": "Removed server  "}[a[1]]+n)
 	case "init":
+		guided := o.ui.Interactive && !o.yes && o.image == ""
+		if guided {
+			if err := o.ui.Project(&o.image, &o.extension, o.store().List()); err != nil {
+				return err
+			}
+		}
+		contents := "image: " + o.image + "\n"
+		if guided && o.extension != "" {
+			if !model.Name.MatchString(o.extension) {
+				return errors.New("invalid extension name")
+			}
+			contents += "extension: " + o.extension + "\n"
+		}
 		f, e := os.OpenFile("offload.yaml", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 		if e != nil {
 			return e
 		}
 		defer f.Close()
-		_, e = f.WriteString("image: " + o.image + "\n")
-		return e
+		_, e = f.WriteString(contents)
+		return o.result(e, "Created offload.yaml")
 	case "extension":
 		return o.extensionCLI(a[1:])
 	}
 	return nil
 }
 func (o *options) extensionCLI(a []string) error {
-	if len(a) == 0 {
-		return errors.New("extension new|validate|test|pack|publish|install|list|info|search|update|remove|rollback|keygen|sign")
-	}
 	s := o.store()
 	op := a[0]
 	a = a[1:]
 	if op == "publish" {
-		if len(a) > 1 {
-			return errors.New("extension publish [DIR] [--dry-run] [--submit]")
-		}
 		if len(a) == 0 {
 			return o.publish(".")
 		}
 		return o.publish(a[0])
 	}
 	if op == "list" {
-		return display(s.List())
+		names := s.List()
+		return o.ui.Installed(names, o.installed(s, names))
 	}
-	if op == "search" {
-		items, e := s.Catalog()
-		if e != nil {
-			return e
-		}
-		var found []extensions.Entry
-		for _, it := range items {
-			if len(a) == 0 || strings.Contains(strings.ToLower(it.Name+" "+it.Description), strings.ToLower(a[0])) {
-				found = append(found, it)
-			}
-		}
-		return display(found)
-	}
-	if len(a) < 1 {
-		return errors.New("missing extension argument")
+	chooseInstall := op == "install" && len(a) == 0 && o.ui.Interactive && !o.yes && !o.dev
+	if op == "search" || chooseInstall {
+		return o.browse(s, a, chooseInstall)
 	}
 	n := a[0]
 	switch op {
 	case "bind":
-		if len(a) != 3 || !model.Image.MatchString(a[2]) || !regexp.MustCompile("(^|@)sha256:[a-f0-9]{64}$").MatchString(a[2]) {
-			return errors.New("extension bind NAME IMMUTABLE_IMAGE")
-		}
 		p, e := s.Load(n)
 		if e != nil {
 			return e
 		}
 		o.Bindings[o.server+"/"+p.Metadata.ID] = a[2]
-		return o.save()
+		return o.result(o.save(), "Bound "+n+" to "+a[2])
 	case "new":
 		owner, name, ok := strings.Cut(n, "/")
 		if !ok {
 			owner, name = "community", n
-		}
-		if len(a) != 1 || !model.Name.MatchString(owner) || !model.Name.MatchString(name) {
-			return errors.New("extension new [PUBLISHER/]NAME")
 		}
 		if e := os.Mkdir(name, 0755); e != nil {
 			return e
@@ -313,25 +333,57 @@ actions:
 				return e
 			}
 		}
+		if o.ui.Rich {
+			o.ui.Success("Created " + owner + "/" + name + " in " + name + "/")
+			o.ui.Notice("Edit offload-extension.yaml, README.md and fixtures/project, then run")
+			fmt.Printf("    cd %s\n    offload extension install --dev .\n    offload extension publish --dry-run\n", name)
+			return nil
+		}
 		fmt.Printf("Created %s/%s in %s/. Edit offload-extension.yaml, README.md and fixtures/project, then run:\n  cd %s\n  offload extension install --dev .\n  offload extension publish --dry-run\n", owner, name, name, name)
 		return nil
 	case "install":
-		return s.Install(n, o.dev, "")
-	case "update", "remove", "rollback":
-		return s.Manage(op, n)
+		o.ui.Start("Checking extension", 0)
+		return o.result(s.Install(n, o.dev, ""), "Installed "+n)
+	case "update":
+		before, err := s.Get(n)
+		if err != nil {
+			return err
+		}
+		o.ui.Start("Checking for updates", 0)
+		if err = s.Manage(op, n); err != nil {
+			return err
+		}
+		o.ui.Stop()
+		if o.ui.Rich {
+			after, err := s.Get(n)
+			if err != nil {
+				return err
+			}
+			if after.Digest == before.Digest && !after.Dev {
+				o.ui.Success(n + " " + after.Version + " is up to date")
+			} else {
+				o.ui.Success("Updated " + n + "  " + before.Version + " → " + after.Version)
+			}
+		}
+		return nil
+	case "remove":
+		return o.result(s.Manage(op, n), "Removed "+n)
+	case "rollback":
+		return o.result(s.Manage(op, n), "Restored "+n)
 	case "info":
 		r, e := s.Get(n)
 		if e != nil {
 			return e
 		}
-		return display(r)
-	case "keygen":
-		return extensions.Keygen(n)
-	case "sign":
-		if len(a) != 2 {
-			return errors.New("sign PRIVATE_KEY FILE")
+		if err := o.ui.Display(n, r); err != nil {
+			return err
 		}
-		return extensions.Sign(n, a[1])
+		o.ui.UpdateHint(n, o.installed(s, []string{n})[n])
+		return nil
+	case "keygen":
+		return o.result(extensions.Keygen(n), "Created signing key "+n)
+	case "sign":
+		return o.result(extensions.Sign(n, a[1]), "Signed "+a[1])
 	case "pack", "validate", "test":
 		p, e := extensions.Directory(n, op != "pack")
 		if e != nil {
@@ -342,7 +394,7 @@ actions:
 			if e != nil {
 				return e
 			}
-			return workspace.Atomic("extension.offload", b)
+			return o.result(workspace.Atomic("extension.offload", b), "Created extension.offload")
 		}
 		if op == "test" {
 			fixtures, _ := filepath.Glob(filepath.Join(n, "fixtures", "*"))
@@ -353,12 +405,13 @@ actions:
 				return errors.New("provide a fixture directory")
 			}
 			for _, d := range fixtures {
-				if e = testFixture(p, d, true); e != nil {
+				if e = testFixture(p, d, !o.ui.Rich); e != nil {
 					return e
 				}
+				o.ui.Success("Passed  " + d)
 			}
 		}
-		return display(p.Metadata)
+		return o.ui.Display("Validated extension", p.Metadata)
 	}
 	return errors.New("unknown extension command")
 }
@@ -396,11 +449,26 @@ func testFixture(p extensions.Package, dir string, verbose bool) error {
 	return nil
 }
 func Main(args []string) (int, error) {
+	o := new(options)
+	code, err := o.run(args)
+	if o.promptErr != nil {
+		err = o.promptErr
+	}
+	if err != nil {
+		err = o.ui.Failure(err)
+		if code == 2 && o.help != nil && !o.ui.JSON {
+			err = fmt.Errorf("%w\n\n%s", err, o.help())
+		}
+	}
+	return code, err
+}
+func (o *options) run(args []string) (int, error) {
 	dir, e := os.UserConfigDir()
 	if e != nil {
 		return 125, e
 	}
-	o := &options{dir: dir + "/offload", inputs: map[string]string{}}
+	o.dir = dir + "/offload"
+	o.inputs = map[string]string{}
 	if d := os.Getenv("OFFLOAD_HOME"); d != "" {
 		o.dir = d
 	}
@@ -415,6 +483,11 @@ func Main(args []string) (int, error) {
 		return 125, err
 	}
 	f := flag.NewFlagSet("offload", flag.ContinueOnError)
+	var presentation ui.Options
+	f.StringVar(&presentation.Mode, "ui", "", "terminal output: auto, plain or rich")
+	f.BoolVar(&presentation.NonInteractive, "non-interactive", false, "never prompt for input or permissions")
+	f.BoolVar(&o.allVersions, "all-versions", false, "include older releases in extension search")
+	f.BoolVar(&o.watch, "watch", false, "monitor jobs interactively")
 	f.StringVar(&o.setupName, "name", "", "name for the new server")
 	f.BoolVar(&o.dryRun, "dry-run", false, "preview extension release without publishing")
 	f.BoolVar(&o.submit, "submit", false, "submit the published version to the catalog")
@@ -427,8 +500,8 @@ func Main(args []string) (int, error) {
 	f.StringVar(&o.timeout, "timeout", "", "job timeout")
 	f.BoolVar(&o.network, "network", false, "allow remote networking")
 	f.BoolVar(&o.yes, "yes", false, "accept displayed permissions")
-	f.BoolVar(&o.quiet, "quiet", false, "suppress progress")
-	f.BoolVar(&o.jsonMode, "json", false, "JSON events")
+	f.BoolVar(&presentation.Quiet, "quiet", false, "suppress progress")
+	f.BoolVar(&presentation.JSON, "json", false, "JSON events")
 	f.BoolVar(&o.overwrite, "overwrite", false, "replace existing regular output files")
 	f.BoolVar(&o.dev, "dev", false, "link local extension")
 	f.BoolVar(&o.detach, "detach", false, "return on acceptance")
@@ -443,11 +516,18 @@ func Main(args []string) (int, error) {
 		o.inputs[k] = x
 		return nil
 	})
-	f.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Offload · remote execution over SSH\n  offload setup user@host [--name NAME]\n  offload extension publish [--dry-run] [--submit]\n  offload [options] -- COMMAND [ARG...]\n  offload [options] [plan] ACTION\n  offload server | config | doctor | extension | init | jobs | logs | fetch | cancel | workspace | cache | version")
-		f.PrintDefaults()
+	resolveUI := func() (*ui.Renderer, error) {
+		opts := presentation
+		if opts.Mode == "" && !o.local {
+			opts.Mode = os.Getenv("OFFLOAD_UI")
+		}
+		return ui.New(opts)
 	}
+	// Render a single contextual help screen after parsing, including errors.
+	f.SetOutput(io.Discard)
+	f.Usage = func() {}
 	var flags, a, raw []string
+	var help bool
 	for i := 0; i < len(args); i++ {
 		x := args[i]
 		if x == "--" {
@@ -455,6 +535,11 @@ func Main(args []string) (int, error) {
 			break
 		}
 		if strings.HasPrefix(x, "-") {
+			// Let presentation flags after --help configure the help view too.
+			if x == "--help" || x == "-help" || x == "-h" || x == "--h" {
+				help = true
+				continue
+			}
 			flags = append(flags, x)
 			v := f.Lookup(strings.TrimLeft(x, "-"))
 			if v != nil && !isBoolean(v) && i+1 < len(args) {
@@ -465,17 +550,38 @@ func Main(args []string) (int, error) {
 			a = append(a, x)
 		}
 	}
-	if e = f.Parse(flags); e == flag.ErrHelp {
-		return 0, nil
-	} else if e != nil {
+	parseErr := f.Parse(flags)
+	o.ui, e = resolveUI()
+	if e != nil {
+		o.ui, _ = ui.New(ui.Options{JSON: presentation.JSON, Quiet: presentation.Quiet})
+	}
+	o.help = func() string {
+		topic, rows, examples := commandHelp(a)
+		return o.ui.Help(f, topic, rows, examples)
+	}
+	if e != nil {
 		return 2, e
 	}
+	if parseErr != nil {
+		return 2, parseErr
+	}
+	if help {
+		fmt.Fprintln(os.Stderr, o.help())
+		return 0, nil
+	}
+	defer o.ui.Stop()
+	if o.watch && (len(a) != 1 || a[0] != "jobs" || len(raw) > 0 || !o.ui.Interactive) {
+		return 2, errors.New("--watch requires offload jobs in an interactive rich terminal")
+	}
 	if len(a) == 0 && len(raw) == 0 {
-		f.Usage()
+		fmt.Fprintln(os.Stderr, o.help())
 		return 2, nil
 	}
 	if (o.dryRun || o.submit) && (len(a) < 2 || a[0] != "extension" || a[1] != "publish" || len(raw) > 0 || o.local) {
 		return 2, errors.New("--dry-run and --submit are only valid for extension publish")
+	}
+	if e = o.validateArgs(a, raw); e != nil {
+		return 2, e
 	}
 	if o.local {
 		if len(a) != 0 || len(raw) == 0 {
@@ -498,6 +604,13 @@ func Main(args []string) (int, error) {
 		case "setup", "server", "config", "extension", "init", "version":
 			return 0, o.admin(a)
 		}
+	}
+	if o.watch {
+		id, err := o.ui.Watch(o.server, o.jobs)
+		if err != nil || id == "" {
+			return 0, err
+		}
+		a = []string{"logs", id}
 	}
 	return o.execute(a, raw)
 }

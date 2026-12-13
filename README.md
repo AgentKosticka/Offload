@@ -41,7 +41,7 @@ If `offload` is not found, add `~/.local/bin` to your PATH (and your shell's sta
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-To install the client now and configure a server later, omit `user@host` from the installer command, then run `offload setup user@host --name lab` when ready.
+To configure a server later, omit `user@host` from the installer command. In a terminal, run `offload setup` to choose the SSH destination, server name and default. You can also supply the details directly with `offload setup user@host --name lab`. Review the deployment permissions before confirming.
 
 ### 2. Run your first command
 
@@ -225,11 +225,31 @@ offload --image node:24 --output 'build/**=dist/' -- npm run build
 
 Offload respects `.gitignore` and `.offloadignore`. Review the plan before sending a new project, especially if it contains credentials or private files. Workers have no network access by default; use `--network` or a trusted network-enabled extension when needed.
 
+### Terminal interface
+
+Offload uses a styled interface in interactive terminals. Run `offload server` to choose your default server, `offload init` to create a project configuration, or `offload extension search` to browse the signed catalog. Use the arrow keys to navigate, Enter to select and Esc to cancel. Ordinary builds stay in terminal scrollback.
+
+For scripts and editor integrations, choose the output explicitly, even when the editor allocates a terminal.
+
+```sh
+# Keep the command's stdout and stderr separate and suppress progress.
+offload --ui=plain --non-interactive --quiet --image python:3.13 -- python analysis.py
+
+# Consume execution events as newline-delimited JSON.
+offload --json --non-interactive build
+
+# Inspect the full request, including the input file inventory.
+offload --json --non-interactive plan build
+```
+
+`--non-interactive` fails if approval is required. Review the project or package first. See [output modes and integration behavior](docs/operations.md#terminal-and-automation) for the stream and exit code contracts.
+
 ### Background jobs
 
 ```sh
 offload --detach --image debian:bookworm-slim -- sleep 30
 offload jobs
+offload jobs --watch  # Select a job and press Enter to follow its logs.
 offload logs JOB_ID
 offload cancel JOB_ID
 offload fetch JOB_ID --output-dir downloads
@@ -237,7 +257,7 @@ offload fetch JOB_ID --output-dir downloads
 
 Offload does not silently fall back to local execution if the connection fails. Check `offload jobs` before retrying a disconnected job. Use `offload --local -- COMMAND` only when you want to run the command locally.
 
-For more options, see `offload --help` and the [client reference](docs/operations.md#client-reference).
+Run `offload --help` for global options or `offload extension --help` for extension commands and arguments. See the [client reference](docs/operations.md#client-reference).
 
 ## Extensions
 
@@ -265,6 +285,20 @@ offload extension install github:OWNER/REPOSITORY
 offload extension install https://example.org/extension.offload
 offload extension install ./extension.offload
 ```
+
+### Versions and updates
+
+Search shows the newest release of each extension. In `offload extension search`, select an extension with multiple versions to see **Choose an older release**. You can also pick a version in `offload extension install`.
+
+```sh
+offload extension search cmake --all-versions
+offload extension install cmake@VERSION  # Replace VERSION with a listed version.
+offload extension list
+offload extension update cmake
+offload extension rollback cmake
+```
+
+Offload keeps one installed version per extension. Rich list and info views show available catalog updates. Updating a catalog install moves to the newest release even if you previously chose a specific version. Rollback retrieves the prior release from its source and verifies its checksum. See [extension storage and rollback](docs/operations.md#extension-storage-and-rollback).
 
 Packages from the [official catalog](https://github.com/AgentKosticka/offload-index) are checked against signed metadata. Direct installations show a checksum for manual verification. Review the source and requested permissions before installing any extension.
 

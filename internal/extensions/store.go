@@ -3,6 +3,7 @@ package extensions
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	_ "embed"
@@ -38,14 +39,17 @@ type Record struct {
 type Store struct {
 	Dir, Index, Key string
 	Approve         func(string) bool
+	InstallPrompt   func(id string, record Record) string
 }
 
 func (s Store) file(name string) string { return filepath.Join(s.Dir, "extensions", name+".json") }
 func (s Store) List() []string {
-	files, _ := filepath.Glob(s.file("*"))
+	files, _ := os.ReadDir(filepath.Join(s.Dir, "extensions"))
 	var names []string
 	for _, f := range files {
-		names = append(names, strings.TrimSuffix(filepath.Base(f), ".json"))
+		if name, ok := strings.CutSuffix(f.Name(), ".json"); ok && !f.IsDir() {
+			names = append(names, name)
+		}
 	}
 	return names
 }
@@ -238,7 +242,8 @@ func verify(pub, sig string, b []byte) bool {
 	s, _ := hex.DecodeString(strings.TrimSpace(sig))
 	return len(k) == ed25519.PublicKeySize && ed25519.Verify(k, b, s)
 }
-func load(source string) ([]byte, error) {
+func load(source string) ([]byte, error) { return loadContext(context.Background(), source) }
+func loadContext(ctx context.Context, source string) ([]byte, error) {
 	var r io.ReadCloser
 	if strings.HasPrefix(source, "https://") {
 		client := http.Client{Timeout: 45 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -247,7 +252,11 @@ func load(source string) ([]byte, error) {
 			}
 			return nil
 		}}
-		res, e := client.Get(source)
+		req, e := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+		if e != nil {
+			return nil, e
+		}
+		res, e := client.Do(req)
 		if e != nil {
 			return nil, e
 		}
@@ -273,7 +282,8 @@ func load(source string) ([]byte, error) {
 	}
 	return b, e
 }
-func (s Store) Catalog() ([]Entry, error) {
+func (s Store) Catalog() (Releases, error) { return s.CatalogContext(context.Background()) }
+func (s Store) CatalogContext(ctx context.Context) (Releases, error) {
 	src, key := s.Index, s.Key
 	if src == "" {
 		src = IndexURL
@@ -284,18 +294,18 @@ func (s Store) Catalog() ([]Entry, error) {
 	if src == "" {
 		return nil, errors.New("no signed index configured, use a direct package or configure index")
 	}
-	b, e := load(src)
+	b, e := loadContext(ctx, src)
 	if e != nil {
 		return nil, e
 	}
-	sig, e := load(src + ".sig")
+	sig, e := loadContext(ctx, src+".sig")
 	if e != nil {
 		return nil, e
 	}
 	if !verify(key, string(sig), b) {
 		return nil, errors.New("invalid index signature")
 	}
-	var entries []Entry
+	var entries Releases
 	if e = json.Unmarshal(b, &entries); e != nil {
 		return nil, e
 	}
@@ -316,6 +326,10 @@ func (s Store) Catalog() ([]Entry, error) {
 	return entries, nil
 }
 func (s Store) Install(source string, dev bool, expected string) error {
+	return s.install(source, dev, expected, nil)
+}
+
+func (s Store) install(source string, dev bool, expected string, restore *Record) error {
 	var p Package
 	var b []byte
 	var e error
@@ -336,6 +350,12 @@ func (s Store) Install(source string, dev bool, expected string) error {
 				return errors.New("use github:owner/repository")
 			}
 			target = "https://github.com/" + strings.Join(repo, "/") + "/releases/latest/download/extension.offload"
+			if restore != nil {
+				if _, err := semver.StrictNewVersion(restore.Version); err != nil {
+					return err
+				}
+				target = "https://github.com/" + strings.Join(repo, "/") + "/releases/download/v" + restore.Version + "/extension.offload"
+			}
 		case strings.HasPrefix(source, "https://"):
 		case strings.HasSuffix(source, ".offload"):
 			target, e = filepath.Abs(source)
@@ -344,7 +364,10 @@ func (s Store) Install(source string, dev bool, expected string) error {
 			}
 			rec.Source = target
 		default:
-			name, ver, _ := strings.Cut(source, "@")
+			name, ver, pinned := strings.Cut(source, "@")
+			if pinned && ver == "" {
+				return errors.New("expected NAME@VERSION")
+			}
 			entries, e := s.Catalog()
 			if e != nil {
 				return e
@@ -364,7 +387,7 @@ func (s Store) Install(source string, dev bool, expected string) error {
 			}
 		}
 		b, e = load(target)
-		if e != nil && strings.HasPrefix(source, "github:") {
+		if e != nil && restore == nil && strings.HasPrefix(source, "github:") {
 			// During a beta GitHub may have no stable "latest" release.
 			repo := strings.TrimPrefix(source, "github:")
 			data, err := load("https://api.github.com/repos/" + repo + "/releases?per_page=10")
@@ -389,6 +412,9 @@ func (s Store) Install(source string, dev bool, expected string) error {
 			return e
 		}
 		rec.Digest = model.Hash(b)
+		if restore != nil && rec.Digest != restore.Digest {
+			return errors.New("previous release checksum changed, rollback aborted")
+		}
 		if item.ID != "" && (rec.Digest != item.SHA256 || !verify(item.Key, item.Signature, b)) {
 			return errors.New("invalid publisher signature or checksum")
 		}
@@ -405,11 +431,18 @@ func (s Store) Install(source string, dev bool, expected string) error {
 	if expected != "" && name != expected {
 		return errors.New("update changed extension name")
 	}
-	old, _ := s.Get(name)
+	old, err := s.Get(name)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if old.Path != "" {
 		if installed, err := s.Load(name); err == nil && installed.Metadata.ID != p.Metadata.ID {
 			return errors.New("name belongs to a different extension")
 		}
+	}
+	// Verify even a same-version download before declaring it current.
+	if expected != "" && restore == nil && old.FromCatalog(name) && !newer(p.Metadata.Version, old.Version) {
+		return s.change(name, old, nil)
 	}
 	rec.Permissions = p.Permissions
 	rec.Version = p.Metadata.Version
@@ -417,21 +450,32 @@ func (s Store) Install(source string, dev bool, expected string) error {
 		rec.Images = append(rec.Images, env.Image)
 	}
 	prompt := fmt.Sprintf("%s@%s from %q\nSHA256 %s\nPermissions %s\nImages %q\nInstall?", p.Metadata.ID, rec.Version, source, rec.Digest, model.JSON(rec.Permissions), rec.Images)
+	if s.InstallPrompt != nil {
+		prompt = s.InstallPrompt(p.Metadata.ID, rec)
+	}
+	if restore != nil {
+		prompt = "Rollback " + name + " to " + restore.Version + "?\n" + prompt
+	}
 	if !s.Approve(prompt) {
 		return errors.New("installation declined")
 	}
-	if !dev {
-		if e = workspace.Atomic(rec.Path, b); e != nil {
-			return e
+	return s.change(name, old, func() error {
+		if !dev {
+			if err := workspace.Atomic(rec.Path, b); err != nil {
+				return err
+			}
 		}
-	}
-	if old.Path != "" {
-		if e = workspace.Atomic(s.file(name)+".previous", model.JSON(old)); e != nil {
-			return e
+		// Keep only a receipt. Reinstalling the same package should not
+		// discard the last distinct version available for rollback.
+		if old.Path != "" && (old.Path != rec.Path || old.Digest != rec.Digest) {
+			if err := workspace.Atomic(s.file(name)+".previous", model.JSON(old)); err != nil {
+				return err
+			}
 		}
-	}
-	return workspace.Atomic(s.file(name), model.JSON(rec))
+		return workspace.Atomic(s.file(name), model.JSON(rec))
+	})
 }
+
 func (s Store) Manage(op, name string) error {
 	r, e := s.Get(name)
 	if e != nil {
@@ -439,19 +483,40 @@ func (s Store) Manage(op, name string) error {
 	}
 	switch op {
 	case "update":
-		return s.Install(r.Source, r.Dev, name)
+		source := r.Source
+		if r.FromCatalog(name) {
+			source = name
+		}
+		return s.Install(source, r.Dev, name)
 	case "remove":
-		os.Remove(s.file(name) + ".previous")
-		return os.Remove(s.file(name))
+		return s.change(name, r, func() error {
+			if err := os.Remove(s.file(name) + ".previous"); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return os.Remove(s.file(name))
+		})
 	case "rollback":
-		b, e := os.ReadFile(s.file(name) + ".previous")
-		if e != nil {
-			return e
+		b, err := os.ReadFile(s.file(name) + ".previous")
+		if os.IsNotExist(err) {
+			return fmt.Errorf("no previous version for %s", name)
 		}
-		if !s.Approve("Restore " + string(b) + "?") {
-			return errors.New("declined")
+		if err != nil {
+			return err
 		}
-		return workspace.Atomic(s.file(name), b)
+		var prev Record
+		if err = json.Unmarshal(b, &prev); err != nil {
+			return err
+		}
+		source := prev.Source
+		if prev.Dev {
+			source = prev.Path
+		} else if prev.FromCatalog(name) {
+			source = name + "@" + prev.Version
+		}
+		if err = s.install(source, prev.Dev, name, &prev); err != nil {
+			return fmt.Errorf("cannot restore %s@%s: %w", name, prev.Version, err)
+		}
+		return nil
 	}
 	return errors.New("unknown operation")
 }
