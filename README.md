@@ -12,7 +12,7 @@ offload --image python:3.13 --output report.csv -- python analysis.py
 
 You can run arbitrary commands in a Docker image or install an extension that knows how to build and test your project.
 
-[Quick start](#quick-start) · [Manual installation](#manual-installation) · [Usage](#usage) · [Extensions](#extensions) · [Contributing](#contributing)
+[Quick start](#quick-start) · [Clients and servers](#clients-and-servers) · [Manual installation](#manual-installation) · [Usage](#usage) · [Extensions](#extensions) · [Contributing](#contributing)
 
 ## Quick start
 
@@ -56,7 +56,62 @@ cat result.txt
 
 `cp` runs on the server. `result.txt` is downloaded to your local directory. Run it again and Offload reuses the content it already has.
 
+## Clients and servers
+
+A server only needs to be deployed once per rootless Docker daemon. Each client keeps its own server list, default server and installed extensions.
+
+### Connect another client to an existing server
+
+On the new client, run the installer **without** an SSH destination. This installs the CLI without redeploying the server.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AgentKosticka/Offload/main/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
+
+ssh user@host
+exit
+
+offload server add lab user@host
+offload server default lab
+offload doctor
+```
+
+The new client needs its own authorized SSH key (or another working key-based SSH configuration) for the account running Offload. Install any extensions you need on that client as well. Clients using the same server account share access to its jobs and remote data; use separate accounts for separate trust domains.
+
+### Add another server
+
+From a client with Offload installed, verify SSH access to the new host and run guided setup:
+
+```sh
+ssh user@other-host
+exit
+
+offload setup user@other-host --name compute
+offload server list
+```
+
+This deploys Offload on the new host and makes `compute` the default. If Offload is already running on that host under the same SSH account, use `offload server add compute user@other-host` instead to avoid redeploying it.
+
+### Choose a server
+
+```sh
+# Change the default for future commands.
+offload server default lab
+
+# Use another server for just one command.
+offload --server compute --image debian:bookworm-slim -- uname -m
+
+# Check a specific server.
+offload --server compute doctor
+
+# Remove a connection from this client (does not uninstall the server).
+offload server remove compute
+```
+
 ## Manual installation
+
+<details>
+<summary>Download binaries, prepare rootless Docker and deploy manually</summary>
 
 Use these steps if you prefer to download and verify releases yourself, or if you manage Docker on the server separately.
 
@@ -148,6 +203,8 @@ offload doctor
 
 Server limits can be changed in `~/offload/.env`. The defaults are 2 CPUs, 2 GiB of RAM, one concurrent job and a 15 GiB storage cleanup budget. See the [operations guide](docs/operations.md#lifecycle) for configuration, upgrades and cleanup.
 
+</details>
+
 ## Usage
 
 Run Offload from the root of your project.
@@ -201,7 +258,7 @@ offload build
 offload test
 ```
 
-The bundled examples use extensions with pinned images for amd64 servers. You can also install extensions directly from GitHub, a URL or a local package:
+These two extensions use pinned images for amd64 servers. You can also install extensions directly from GitHub, a URL or a local package:
 
 ```sh
 offload extension install github:OWNER/REPOSITORY
@@ -211,7 +268,88 @@ offload extension install ./extension.offload
 
 Packages from the [official catalog](https://github.com/AgentKosticka/offload-index) are checked against signed metadata. Direct installations show a checksum for manual verification. Review the source and requested permissions before installing any extension.
 
-To add support for another language or framework, see [Writing an extension](docs/extensions.md).
+### Create your own extension
+
+You don't need to fork Offload or write Go code. A declarative extension is a YAML manifest that describes which projects it recognizes, which Docker image to use and what commands to run.
+
+**1. Generate a starter extension**
+
+```sh
+offload extension new myname/echo-file
+cd echo-file
+```
+
+Replace `myname` with your publisher name. The CLI creates:
+
+```text
+echo-file/
+├── offload-extension.yaml
+├── README.md
+├── LICENSE
+├── .gitignore
+└── fixtures/
+    └── project/
+        └── example.txt
+```
+
+**2. Define what it does**
+
+The generated `offload-extension.yaml` contains a working example:
+
+```yaml
+apiVersion: offload.dev/v1
+kind: Extension
+metadata:
+  id: myname/echo-file
+  name: echo-file
+  description: Print the contents of example.txt
+  version: 1.0.0
+  license: Apache-2.0
+compatibility: {core: '>=1.0.0 <2.0.0'}
+detect: {files: [example.txt]}
+environment:
+  image: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+actions:
+  run:
+    steps:
+      - argv: [cat, example.txt]
+```
+
+Change `detect.files` to match your project's marker files, select a digest-pinned Docker image with the tools you need, and define actions such as `build`, `test` or `run`. You can also declare inputs, persistent caches, artifact downloads and network permissions. Update the README and test fixtures to match.
+
+**3. Test locally and on your server**
+
+```sh
+offload extension validate .
+offload extension test .
+offload extension install --dev .
+
+# Try the generated example.
+(cd fixtures/project && offload --extension echo-file plan run)
+(cd fixtures/project && offload --extension echo-file run)
+```
+
+Development installation links to your local extension directory, so edits are picked up without repackaging. Reinstall when changing declared permissions. The first two commands check the manifest and execution plans without running remote workers; the final command runs the action on your configured server.
+
+**4. Publish and share**
+
+Create a public GitHub repository for your extension, commit and push your changes, then authenticate with the [GitHub CLI](https://cli.github.com/).
+
+```sh
+gh auth login
+offload extension publish --dry-run
+offload extension publish
+```
+
+The publish command signs the package and creates a GitHub release. Other users can install it with:
+
+```sh
+offload extension install github:OWNER/REPOSITORY
+```
+
+To also submit it to the [extension catalog](https://github.com/AgentKosticka/offload-index), use `offload extension publish --submit`. This opens a pull request for review; once accepted and signed into the catalog, users can discover the extension with `offload extension search` and install it by name. Keep your publisher key private and bump the manifest version for new releases.
+
+For the full manifest reference, manual packaging and more advanced WASM-based extensions, see the [extension author guide](docs/extensions.md), [JSON Schema](api/schemas/extension.schema.json) and [Rust SDK](sdk/rust).
 
 ## Contributing
 
