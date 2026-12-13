@@ -13,31 +13,17 @@ cat result.txt
 
 Offload uses the current directory as the project root. A second run sends only missing content. Toolchains, detection rules and actions such as `build` come from independent extensions. Arbitrary argv execution works without an extension.
 
-## Install
+## Install and connect
 
-Download the appropriate client bundle from the [beta release](https://github.com/AgentKosticka/Offload/releases/tag/v1.0.0-beta.1). Each bundle includes both server architectures. Check the [release signature](docs/operations.md#verify-a-release) and SHA-256 sums before installing.
-
-```sh
-mkdir -p ~/.local/bin
-tar -C ~/.local/bin -xzf offload-amd64.tar.gz
-export PATH="$HOME/.local/bin:$PATH"
-offload version
-```
-
-Use `offload-arm64.tar.gz` for an ARM64 laptop. Alternatively, build from source with Go 1.26.12 or newer using `make build`. Put both binaries under `bin/` on your PATH. For cross-architecture deployment use the release bundle.
-
-## Connect a host
-
-Use a **dedicated account on a trusted Linux server** with rootless Docker, Compose v2 or newer and delegated CPU, memory and PID controllers. [Server prerequisites and upgrades](docs/operations.md) cover the setup. Verify the SSH host key and configure public key access first. Both a host alias and an SSH URI work.
+Use a non-root Linux account with SSH key access, systemd and cgroup v2. Replace `user@host` with your SSH destination. Review [the installer](install.sh) before running it.
 
 ```sh
-offload server add lab ssh://offload@host
-offload server setup lab
-offload server default lab
-offload doctor
+curl -fsSL https://raw.githubusercontent.com/AgentKosticka/Offload/main/install.sh | bash -s -- user@host
 ```
 
-Setup uploads the server binary and builds its Docker image on the host. The server listens on a Unix socket. The client uses SSH and `docker exec` to reach it. No local Docker installation is necessary.
+Omit the destination to install only, then run `offload setup user@host`. The installer uses curl, Bash, OpenSSL 3 and standard Linux tools to verify the signed bundle and install into `~/.local/bin`. Add that directory to PATH if prompted. [Manual downloads](https://github.com/AgentKosticka/Offload/releases/tag/v1.0.0-beta.2) and [verification](docs/operations.md#verify-a-release) are also available.
+
+After confirmation, setup checks rootless Docker, installs missing user-local tools and may request sudo for apt prerequisites and lingering. It deploys the server under `~/offload` and sets the default after a successful connection. See [server requirements](docs/operations.md) for administrator steps. Run `offload doctor` to check connectivity.
 
 ## Use it
 
@@ -68,7 +54,7 @@ offload extension install ./extension.offload
 
 The signed [catalog](https://github.com/AgentKosticka/offload-index) verifies the package digest and publisher signature. Direct installations display the checksum for manual verification. Review each source and the permissions requested. Extension installation never executes a local installer.
 
-**First use of the reference extensions requires a one-time image build on your own host.** Follow the [CMake](https://github.com/AgentKosticka/offload-cmake) or [WPILib](https://github.com/AgentKosticka/offload-frc) environment instructions. You can bind your own immutable image ID. Registry-hosted images in other extensions are pulled automatically.
+The [CMake](https://github.com/AgentKosticka/offload-cmake) and [WPILib](https://github.com/AgentKosticka/offload-frc) extensions pull their pinned public images on first use on amd64 servers. Run these commands from the project root.
 
 ```sh
 offload plan build

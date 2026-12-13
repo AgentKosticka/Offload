@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/url"
 
+	"offload.dev/offload"
 	"offload.dev/offload/internal/extensions"
 	"offload.dev/offload/internal/model"
 	"offload.dev/offload/internal/wire"
@@ -27,6 +28,8 @@ type Config struct {
 	Trust                           map[string]string
 }
 type options struct {
+	setupName      string
+	dryRun, submit bool
 	Config
 	dir, server, image, extension, outputDir, memory, timeout             string
 	cpus                                                                  int
@@ -106,9 +109,9 @@ func (s *session) close() {
 func (o *options) connect() (*session, error) {
 	dest := o.Servers[o.server]
 	if dest == "" {
-		return nil, errors.New("configure a server with offload server add NAME ssh://user@host")
+		return nil, errors.New("configure a server with offload setup user@host")
 	}
-	cmd, e := ssh(dest, "docker exec -i offload-server offloadd bridge")
+	cmd, e := ssh(dest, rootlessEnv+"docker exec -i offload-server offloadd bridge")
 	if e != nil {
 		return nil, e
 	}
@@ -137,6 +140,11 @@ func (o *options) connect() (*session, error) {
 }
 func (o *options) admin(a []string) error {
 	switch a[0] {
+	case "setup":
+		if len(a) != 2 {
+			return errors.New("setup USER@HOST [--name NAME]")
+		}
+		return o.onboard(a[1], o.setupName)
 	case "version":
 		return display(map[string]any{"core": model.Version, "protocol": model.Protocol, "extensions": model.API})
 	case "config":
@@ -218,11 +226,20 @@ func (o *options) admin(a []string) error {
 }
 func (o *options) extensionCLI(a []string) error {
 	if len(a) == 0 {
-		return errors.New("extension new|validate|test|pack|install|list|info|search|update|remove|rollback|keygen|sign")
+		return errors.New("extension new|validate|test|pack|publish|install|list|info|search|update|remove|rollback|keygen|sign")
 	}
 	s := o.store()
 	op := a[0]
 	a = a[1:]
+	if op == "publish" {
+		if len(a) > 1 {
+			return errors.New("extension publish [DIR] [--dry-run] [--submit]")
+		}
+		if len(a) == 0 {
+			return o.publish(".")
+		}
+		return o.publish(a[0])
+	}
 	if op == "list" {
 		return display(s.List())
 	}
@@ -255,13 +272,49 @@ func (o *options) extensionCLI(a []string) error {
 		o.Bindings[o.server+"/"+p.Metadata.ID] = a[2]
 		return o.save()
 	case "new":
-		if !model.Name.MatchString(n) {
-			return errors.New("invalid name")
+		owner, name, ok := strings.Cut(n, "/")
+		if !ok {
+			owner, name = "community", n
 		}
-		if e := os.Mkdir(n, 0755); e != nil {
+		if len(a) != 1 || !model.Name.MatchString(owner) || !model.Name.MatchString(name) {
+			return errors.New("extension new [PUBLISHER/]NAME")
+		}
+		if e := os.Mkdir(name, 0755); e != nil {
 			return e
 		}
-		return os.WriteFile(n+"/offload-extension.yaml", []byte(fmt.Sprintf("apiVersion: %s\nkind: Extension\nmetadata: {id: community/%s, name: %s, version: 1.0.0, license: Apache-2.0}\ncompatibility: {core: '>=1.0.0 <2.0.0'}\ndetect: {files: [example.txt]}\nenvironment: {image: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e}\nactions:\n  run:\n    steps:\n      - argv: [cat, example.txt]\n", model.API, n, n)), 0644)
+		if e := os.MkdirAll(filepath.Join(name, "fixtures", "project"), 0755); e != nil {
+			return e
+		}
+		manifest := fmt.Sprintf(`apiVersion: %s
+kind: Extension
+metadata:
+  id: %s/%s
+  name: %s
+  description: Print the contents of example.txt
+  version: 1.0.0
+  license: Apache-2.0
+compatibility: {core: '>=1.0.0 <2.0.0'}
+detect: {files: [example.txt]}
+environment:
+  image: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+actions:
+  run:
+    steps:
+      - argv: [cat, example.txt]
+`, model.API, owner, name, name)
+		for file, data := range map[string]string{
+			"offload-extension.yaml":       manifest,
+			"LICENSE":                      offload.License,
+			"README.md":                    "# " + name + "\n\nRun `offload run` from a directory containing `example.txt`.\n",
+			"fixtures/project/example.txt": "Hello from Offload!\n",
+			".gitignore":                   "*.key\n*.offload\n*.offload.sig\n",
+		} {
+			if e := os.WriteFile(filepath.Join(name, file), []byte(data), 0644); e != nil {
+				return e
+			}
+		}
+		fmt.Printf("Created %s/%s in %s/. Edit offload-extension.yaml, README.md and fixtures/project, then run:\n  cd %s\n  offload extension install --dev .\n  offload extension publish --dry-run\n", owner, name, name, name)
+		return nil
 	case "install":
 		return s.Install(n, o.dev, "")
 	case "update", "remove", "rollback":
@@ -300,7 +353,7 @@ func (o *options) extensionCLI(a []string) error {
 				return errors.New("provide a fixture directory")
 			}
 			for _, d := range fixtures {
-				if e = testFixture(p, d); e != nil {
+				if e = testFixture(p, d, true); e != nil {
 					return e
 				}
 			}
@@ -309,7 +362,7 @@ func (o *options) extensionCLI(a []string) error {
 	}
 	return errors.New("unknown extension command")
 }
-func testFixture(p extensions.Package, dir string) error {
+func testFixture(p extensions.Package, dir string, verbose bool) error {
 	r, e := os.OpenRoot(dir)
 	if e != nil {
 		return e
@@ -336,7 +389,9 @@ func testFixture(p extensions.Package, dir string) error {
 		if b, err := r.ReadFile(act + ".json"); err == nil && strings.TrimSpace(string(b)) != string(model.JSON(plan)) {
 			return fmt.Errorf("snapshot mismatch: %s/%s", dir, act)
 		}
-		fmt.Println(dir, act, string(model.JSON(plan)))
+		if verbose {
+			fmt.Println(dir, act, string(model.JSON(plan)))
+		}
 	}
 	return nil
 }
@@ -360,6 +415,9 @@ func Main(args []string) (int, error) {
 		return 125, err
 	}
 	f := flag.NewFlagSet("offload", flag.ContinueOnError)
+	f.StringVar(&o.setupName, "name", "", "name for the new server")
+	f.BoolVar(&o.dryRun, "dry-run", false, "preview extension release without publishing")
+	f.BoolVar(&o.submit, "submit", false, "submit the published version to the catalog")
 	f.StringVar(&o.server, "server", o.Default, "server name")
 	f.StringVar(&o.image, "image", "", "worker or setup image")
 	f.StringVar(&o.extension, "extension", "", "select extension")
@@ -386,7 +444,7 @@ func Main(args []string) (int, error) {
 		return nil
 	})
 	f.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Offload · remote execution over SSH\n  offload [options] -- COMMAND [ARG...]\n  offload [options] [plan] ACTION\n  offload server | config | doctor | extension | init | jobs | logs | fetch | cancel | workspace | cache | version")
+		fmt.Fprintln(os.Stderr, "Offload · remote execution over SSH\n  offload setup user@host [--name NAME]\n  offload extension publish [--dry-run] [--submit]\n  offload [options] -- COMMAND [ARG...]\n  offload [options] [plan] ACTION\n  offload server | config | doctor | extension | init | jobs | logs | fetch | cancel | workspace | cache | version")
 		f.PrintDefaults()
 	}
 	var flags, a, raw []string
@@ -416,6 +474,9 @@ func Main(args []string) (int, error) {
 		f.Usage()
 		return 2, nil
 	}
+	if (o.dryRun || o.submit) && (len(a) < 2 || a[0] != "extension" || a[1] != "publish" || len(raw) > 0 || o.local) {
+		return 2, errors.New("--dry-run and --submit are only valid for extension publish")
+	}
 	if o.local {
 		if len(a) != 0 || len(raw) == 0 {
 			return 2, errors.New("--local requires an explicit command")
@@ -434,7 +495,7 @@ func Main(args []string) (int, error) {
 	}
 	if len(a) > 0 {
 		switch a[0] {
-		case "server", "config", "extension", "init", "version":
+		case "setup", "server", "config", "extension", "init", "version":
 			return 0, o.admin(a)
 		}
 	}

@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	_ "embed"
 	"fmt"
 	"offload.dev/offload/deploy/docker"
+	"offload.dev/offload/internal/model"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +17,7 @@ import (
 // No Go compiler, Docker SDK or exposed TCP listener is required on the client.
 func setup(dest, image string, build bool) error {
 	files := map[string][]byte{"compose.yaml.new": []byte(strings.ReplaceAll(docker.Compose, "offload-server:local", image))}
-	command := "set -eu; docker compose version; docker info --format '{{.SecurityOptions}}' | grep -q rootless; test -S \"$XDG_RUNTIME_DIR/docker.sock\"; umask 077; mkdir -p ~/offload ~/.local/share/offload; cd ~/offload; tar xzf -; docker compose -f compose.yaml.new config -q; "
+	command := rootlessEnv + "set -eu; docker compose version; docker info --format '{{.SecurityOptions}}' | grep -q rootless; test -S \"$XDG_RUNTIME_DIR/docker.sock\"; umask 077; mkdir -p ~/offload ~/.local/share/offload; cd ~/offload; if docker ps --format '{{.Names}}' | grep -Eq '^offload-[a-f0-9]{24}$'; then echo 'Active Offload job. Retry after completion.' >&2; exit 1; fi; tar xzf -; docker compose -f compose.yaml.new config -q; "
 	if build {
 		exe, e := os.Executable()
 		if e != nil {
@@ -43,9 +45,9 @@ func setup(dest, image string, build bool) error {
 			return fmt.Errorf("place offloadd-linux-%s next to the CLI or pass --image: %w", arch, e)
 		}
 		files["offloadd"] = bin
-		command += "docker build -t offload-server:local .; "
+		command += "tar cf - Dockerfile offloadd | docker build -t offload-server:local -; "
 	}
-	command += "mv compose.yaml.new compose.yaml; docker compose up -d; sleep 2; docker exec offload-server test -S /tmp/offload.sock"
+	command += "mv compose.yaml.new compose.yaml; docker compose up -d; for n in 1 2 3 4 5 6 7 8 9 10; do if docker exec offload-server test -S /tmp/offload.sock 2>/dev/null; then exit 0; fi; sleep 1; done; docker logs --tail 8 offload-server; exit 1"
 	cmd, e := ssh(dest, command)
 	if e != nil {
 		return e
@@ -71,4 +73,77 @@ func setup(dest, image string, build bool) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+//go:embed bootstrap.sh
+var bootstrapScript string
+
+const rootlessEnv = `export PATH="$HOME/.local/share/offload-tools/bin:$PATH"; unset DOCKER_CONTEXT; export DOCKER_HOST="unix://${XDG_RUNTIME_DIR:?No systemd login session}/docker.sock"; `
+
+func (o *options) onboard(target, name string) error {
+	if _, e := ssh(target, "true"); e != nil {
+		return e
+	}
+	if name == "" {
+		name = strings.TrimPrefix(target, "ssh://")
+		if i := strings.LastIndexByte(name, '@'); i >= 0 {
+			name = name[i+1:]
+		}
+		name, _, _ = strings.Cut(name, ":")
+	}
+	if !model.Name.MatchString(name) {
+		return fmt.Errorf("provide a valid --name for this server")
+	}
+	if old := o.Servers[name]; old != "" && strings.TrimPrefix(old, "ssh://") != strings.TrimPrefix(target, "ssh://") {
+		return fmt.Errorf("server %q already points elsewhere, choose --name", name)
+	}
+	image := o.image
+	if image == "" {
+		image = "offload-server:local"
+	}
+	if !model.Image.MatchString(image) {
+		return fmt.Errorf("invalid image")
+	}
+	if !o.approve(fmt.Sprintf("Set up %q at %s and make it the default?\nChecks rootless Docker. If needed, installs user-local Docker tools and uses sudo for apt prerequisites and login lingering. Deploys %s under ~/offload.", name, target, image)) {
+		return fmt.Errorf("declined")
+	}
+	script := "bash -c '" + strings.ReplaceAll(bootstrapScript, "'", "'\\''") + "'"
+	check, e := ssh(target, script)
+	if e != nil {
+		return e
+	}
+	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 && !o.yes {
+		for i, arg := range check.Args {
+			switch arg {
+			case "-T":
+				check.Args[i] = "-tt"
+			case "BatchMode=yes":
+				check.Args[i] = "BatchMode=no"
+			case "StrictHostKeyChecking=yes":
+				check.Args[i] = "StrictHostKeyChecking=ask"
+			}
+		}
+		check.Stdin = os.Stdin
+	}
+	check.Stdout = os.Stderr
+	check.Stderr = os.Stderr
+	if e = check.Run(); e != nil {
+		return fmt.Errorf("prerequisite check failed. Verify key-based SSH to %s, then retry: %w", target, e)
+	}
+	if e = setup(target, image, o.image == ""); e != nil {
+		return fmt.Errorf("server deployment failed: %w", e)
+	}
+	o.server = name
+	o.Servers[name] = target
+	s, e := o.connect()
+	if e != nil {
+		return e
+	}
+	defer s.close()
+	o.Default = name
+	if e = o.save(); e != nil {
+		return e
+	}
+	fmt.Fprintf(os.Stderr, "Connected to %s. Try offload extension search or offload --image debian:bookworm-slim -- uname -m\n", name)
+	return display(s.hello.Data)
 }

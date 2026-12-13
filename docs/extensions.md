@@ -3,17 +3,15 @@
 Start from an empty directory with the CLI installed. No fork of Offload is required.
 
 ```sh
-offload extension new echo-file
+offload extension new myname/echo-file
 cd echo-file
-mkdir -p fixtures/project
-printf 'sample\n' > fixtures/project/example.txt
 offload extension validate .
 offload extension test .
 offload extension install --dev .
 (cd fixtures/project && offload plan run)
 ```
 
-Supply your actual LICENSE and README before packaging. The starter metadata assumes Apache-2.0. Use the [JSON Schema](../api/schemas/extension.schema.json) in a YAML editor. IDs use `publisher/name`. Short names must be distinct on the client. A detection rule matches when every named regular file exists. Ambiguity requires `--extension NAME`.
+Edit the generated README, manifest and fixture. Review the included LICENSE. The starter metadata assumes Apache-2.0. Use the [JSON Schema](../api/schemas/extension.schema.json) in a YAML editor. IDs use `publisher/name`. Short names must be distinct on the client. A detection rule matches when every named regular file exists. Ambiguity requires `--extension NAME`.
 
 ```yaml
 apiVersion: offload.dev/v1
@@ -47,6 +45,17 @@ Build a WASI Preview 1 command targeting `wasm32-wasip1` and set `plugin: plugin
 Test fixture directories under `fixtures/` should contain normal project markers. Optional `ACTION.json` files contain the expected compact execution plan. An `expected-error.txt` substring checks unsupported projects. `extension test` only evaluates detection and planning. Use your own trusted Docker host to test workers.
 
 ## Publish
+
+Use GitHub CLI (`gh auth login`). From your clean public repository, push your reviewed commit, then run the following. Build any plugin.wasm first. Pin environment images by SHA-256 digest.
+
+```sh
+offload extension publish --dry-run
+offload extension publish --submit
+```
+
+The preview validates fixtures and builds the package offline. Publishing generates a signing key on first use, creates a signed GitHub release from the manifest version and prints the install command. Back up `~/.config/offload/publisher.key` privately (or your configured Offload home). Omit `--submit` for direct GitHub distribution only. With `--submit` the CLI also opens an index pull request for review. Retry with identical assets to finish a submission. Bump the version for changes.
+
+## Manual publishing
 
 ```sh
 offload extension pack .

@@ -1,6 +1,10 @@
 # Operations
 
-## Prepare a server
+## Guided setup
+
+Run `offload setup user@host [--name lab]` with a dedicated SSH account and Bash. Verify the SSH host key when prompted. Setup requires a systemd user session, cgroup v2 and 65536 subordinate UIDs and GIDs. It can install missing apt prerequisites with sudo, enable lingering and install digest-checked Docker tools in the account. Administrators may need to delegate cpu, memory and pids or enable rootless namespaces. Rerun after correcting prerequisites. Use `--yes` only with an already verified SSH host.
+
+## Manual preparation
 
 Follow [Docker's rootless installation guide](https://docs.docker.com/engine/security/rootless/) with a dedicated Linux account. Install Docker Engine, the Compose plugin, user session support, uidmap and rootless networking prerequisites as an administrator. Allocate subordinate UIDs/GIDs. Enable lingering for the chosen account if the daemon should run at boot.
 

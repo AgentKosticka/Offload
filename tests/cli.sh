@@ -7,9 +7,8 @@ cd "$tmp"
 export OFFLOAD_HOME="$tmp/state"
 "$cli" extension new sample
 cd sample
-printf 'MIT\n' >LICENSE
-mkdir -p fixtures/project
-touch fixtures/project/example.txt
+"$cli" extension publish --dry-run --submit
+test ! -e "$OFFLOAD_HOME/publisher.key"
 "$cli" extension test .
 "$cli" extension pack .
 "$cli" extension install --yes ./extension.offload
