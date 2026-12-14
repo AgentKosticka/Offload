@@ -1,4 +1,4 @@
-# Offload
+# <img src="docs/offload.svg" width="48" height="48" align="absmiddle" alt=""> Offload
 
 [![Release](https://img.shields.io/github/v/release/AgentKosticka/Offload?include_prereleases)](https://github.com/AgentKosticka/Offload/releases) [![CI](https://github.com/AgentKosticka/Offload/actions/workflows/check.yml/badge.svg)](https://github.com/AgentKosticka/Offload/actions/workflows/check.yml) [![License](https://img.shields.io/github/license/AgentKosticka/Offload)](LICENSE)
 
