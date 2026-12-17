@@ -37,7 +37,7 @@ jobs:
           ./offload extension validate extension
           ./offload extension test extension
           ./offload extension pack extension
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: extension
           path: extension.offload
