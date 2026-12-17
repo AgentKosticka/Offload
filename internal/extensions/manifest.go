@@ -12,10 +12,12 @@ import (
 	"go.yaml.in/yaml/v3"
 	"io"
 	"offload.dev/offload/internal/model"
+	"offload.dev/offload/internal/toolchain"
 	"offload.dev/offload/internal/workspace"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,11 +37,38 @@ type Input struct {
 	Default string   `json:"default"`
 	Choices []string `json:"choices,omitempty"`
 }
+
+type ToolchainSpec struct {
+	Sysroot            bool `yaml:"sysroot" json:"sysroot,omitempty"`
+	RequireHostVersion bool `yaml:"requireHostVersion" json:"requireHostVersion,omitempty"`
+	RequireMatch       bool `yaml:"requireMatch" json:"requireMatch,omitempty"`
+	Archive            string
+	ImageArchives      map[string]string `yaml:"imageArchives,omitempty" json:"imageArchives,omitempty"`
+	Actions            []string
+}
+
+// Exact host matching is stronger than agreement on a shared fallback.
+func (p ToolchainSpec) MustMatch() bool { return p.RequireMatch || p.RequireHostVersion }
+
+// Integration is static package content, never supplied by a worker or WASM.
+type Integration struct {
+	Toolchains map[string]ToolchainSpec `json:",omitempty"`
+	GCC        *ToolchainSpec           `json:",omitempty"` // Legacy integration.gcc, normalized during parsing.
+	Script     string
+	Append     map[string]string
+	Defaults   map[string]string
+	Cache      string
+}
+
 type Action struct {
+	Fresh     []string
+	Clean     []string
 	Steps     []model.Step     `json:"steps"`
 	Artifacts []model.Artifact `json:"artifacts"`
 }
 type Manifest struct {
+	Requires      map[string]string
+	Integration   *Integration
 	API           string `yaml:"apiVersion"`
 	Kind          string
 	Metadata      Metadata
@@ -97,6 +126,14 @@ func Parse(files map[string][]byte, dev bool) (Package, error) {
 		if !model.Image.MatchString(env.Image) || !dev && !pinned.MatchString(env.Image) {
 			return Package{}, fmt.Errorf("pin image %q by sha256 digest", env.Image)
 		}
+		for id, v := range env.Provides {
+			if _, err := semver.NewVersion(v); err != nil || !dependencyName.MatchString(id) {
+				return Package{}, fmt.Errorf("invalid environment capability %q", id)
+			}
+		}
+	}
+	if _, err := m.environment("", nil, nil); err != nil {
+		return Package{}, err
 	}
 	if len(m.Permissions.ProjectRead) > 32 {
 		return Package{}, fmt.Errorf("metadata read limit exceeded")
@@ -108,7 +145,83 @@ func Parse(files map[string][]byte, dev bool) (Package, error) {
 			return Package{}, fmt.Errorf("unknown hook %q", h)
 		}
 	}
+	if spec := m.Integration; spec != nil {
+		if spec.GCC != nil {
+			if spec.Toolchains == nil {
+				spec.Toolchains = map[string]ToolchainSpec{}
+			}
+			if _, exists := spec.Toolchains["gcc"]; exists {
+				return Package{}, fmt.Errorf("duplicate GCC policy")
+			}
+			spec.Toolchains["gcc"] = *spec.GCC
+			spec.GCC = nil
+		}
+		for id, g := range spec.Toolchains {
+			if toolchain.Lookup(id) == nil {
+				return Package{}, fmt.Errorf("unknown toolchain provider %q", id)
+			}
+			if g.Sysroot && (g.Archive == "" || !g.RequireMatch) || len(g.Actions) == 0 || g.Archive != "" && !toolchain.Digest.MatchString(g.Archive) {
+				return Package{}, fmt.Errorf("invalid %s negotiation settings", id)
+			}
+			for image, digest := range g.ImageArchives {
+				declared := false
+				for _, candidate := range appendEnv(m) {
+					if candidate.Image == image {
+						declared = true
+						break
+					}
+				}
+				if !declared || !toolchain.Digest.MatchString(digest) || !g.RequireMatch {
+					return Package{}, fmt.Errorf("invalid %s image archive for %q", id, image)
+				}
+			}
+			for _, a := range g.Actions {
+				if _, ok := m.Actions[a]; !ok {
+					return Package{}, fmt.Errorf("unknown %s action %q", id, a)
+				}
+			}
+		}
+		if len(files["integration"]) == 0 {
+			return Package{}, fmt.Errorf("missing integration")
+		}
+		paths := []string{spec.Script}
+		if spec.Cache != "" {
+			if strings.ContainsAny(spec.Cache, "!*?[]#") {
+				return Package{}, fmt.Errorf("cache requires a literal directory")
+			}
+			paths = append(paths, spec.Cache)
+		}
+		for path, line := range spec.Append {
+			if strings.TrimSpace(line) == "" || strings.ContainsAny(line, "\r\n\x00") {
+				return Package{}, fmt.Errorf("invalid integration line")
+			}
+			paths = append(paths, path)
+		}
+		for path, line := range spec.Defaults {
+			if k, _, ok := strings.Cut(line, "="); !ok || strings.TrimSpace(k) == "" || strings.ContainsAny(line, "\r\n\x00") {
+				return Package{}, fmt.Errorf("invalid default")
+			}
+			paths = append(paths, path)
+		}
+		seen := map[string]bool{}
+		for _, path := range paths {
+			if seen[path] || !model.Safe(path) || workspace.Sensitive(path) {
+				return Package{}, fmt.Errorf("unsafe or duplicate integration path %q", path)
+			}
+			seen[path] = true
+		}
+	}
 	for name, a := range m.Actions {
+		for _, path := range a.Fresh {
+			if !model.Safe(path) || workspace.Sensitive(path) || m.check(Action{Artifacts: []model.Artifact{{To: path}}}) != nil {
+				return Package{}, fmt.Errorf("invalid freshness output %q", path)
+			}
+		}
+		for _, action := range a.Clean {
+			if len(m.Actions[action].Fresh) == 0 {
+				return Package{}, fmt.Errorf("unknown clean target %q", action)
+			}
+		}
 		if m.Plugin == "" {
 			plan := model.Plan{API: model.API, Environment: m.Environment, Steps: a.Steps, Caches: m.Caches, Artifacts: a.Artifacts}
 			if e := plan.Validate(); e != nil {
@@ -148,21 +261,24 @@ func (m Manifest) check(a Action) error {
 }
 
 type Context struct {
-	Hook       string            `json:"hook"`
-	Action     string            `json:"action"`
-	Files      map[string]string `json:"files"`
-	Inputs     map[string]string `json:"inputs"`
-	Server     json.RawMessage   `json:"server,omitempty"`
-	Diagnostic string            `json:"diagnostic,omitempty"`
+	Requirements *Requirements     `json:"requirements,omitempty"`
+	Hook         string            `json:"hook"`
+	Action       string            `json:"action"`
+	Files        map[string]string `json:"files"`
+	Inputs       map[string]string `json:"inputs"`
+	Server       json.RawMessage   `json:"server,omitempty"`
+	Diagnostic   string            `json:"diagnostic,omitempty"`
 }
 type Result struct {
-	Error       string           `json:"error"`
-	Match       *bool            `json:"match"`
-	Environment string           `json:"environment"`
-	Steps       []model.Step     `json:"steps"`
-	Artifacts   []model.Artifact `json:"artifacts"`
-	Exclude     []string         `json:"exclude"`
-	Diagnostic  string           `json:"diagnostic"`
+	Requires    map[string]string `json:"requires,omitempty"`
+	Native      map[string]string `json:"native,omitempty"`
+	Error       string            `json:"error"`
+	Match       *bool             `json:"match"`
+	Environment string            `json:"environment"`
+	Steps       []model.Step      `json:"steps"`
+	Artifacts   []model.Artifact  `json:"artifacts"`
+	Exclude     []string          `json:"exclude"`
+	Diagnostic  string            `json:"diagnostic"`
 }
 type limited struct{ bytes.Buffer }
 
@@ -309,14 +425,19 @@ func (p Package) Matches(root *os.Root) (bool, error) {
 	return v.Match == nil || *v.Match, e
 }
 func (p Package) Plan(root *os.Root, action string, inputs map[string]string, server json.RawMessage) (model.Plan, []string, error) {
+	plan, exclude, _, err := p.Discover(root, action, inputs, server)
+	return plan, exclude, err
+}
+
+func (p Package) Discover(root *os.Root, action string, inputs map[string]string, server json.RawMessage) (model.Plan, []string, Requirements, error) {
 	var plan model.Plan
 	a, ok := p.Actions[action]
 	if !ok {
-		return plan, nil, fmt.Errorf("unknown action %q", action)
+		return plan, nil, Requirements{}, fmt.Errorf("unknown action %q", action)
 	}
 	c, e := p.context(root, action, inputs)
 	if e != nil {
-		return plan, nil, e
+		return plan, nil, Requirements{}, e
 	}
 	c.Server = server
 	var v Result
@@ -324,7 +445,15 @@ func (p Package) Plan(root *os.Root, action string, inputs map[string]string, se
 		c.Hook = hook
 		res, err := p.call(c)
 		if err != nil {
-			return plan, nil, err
+			return plan, nil, Requirements{}, err
+		}
+		if hook == "resolve" {
+			requirements, err := p.requirements(action, res.Native)
+			if err != nil {
+				return plan, nil, Requirements{}, err
+			}
+			requirements.Runtime = res.Requires
+			c.Requirements = &requirements
 		}
 		if res.Environment != "" {
 			v.Environment = res.Environment
@@ -337,11 +466,14 @@ func (p Package) Plan(root *os.Root, action string, inputs map[string]string, se
 		}
 		v.Exclude = append(v.Exclude, res.Exclude...)
 	}
-	env := p.Environment
-	if v.Environment != "" {
-		env, ok = p.Environments[v.Environment]
-		if !ok {
-			return plan, nil, fmt.Errorf("undeclared environment %q", v.Environment)
+	env, err := p.environment(v.Environment, server, c.Requirements.Runtime)
+	if err != nil {
+		return plan, nil, Requirements{}, err
+	}
+	for id, policy := range c.Requirements.Toolchains {
+		if digest, ok := policy.ImageArchives[env.Image]; ok {
+			policy.Archive = digest
+			c.Requirements.Toolchains[id] = policy
 		}
 	}
 	if v.Steps != nil {
@@ -351,7 +483,7 @@ func (p Package) Plan(root *os.Root, action string, inputs map[string]string, se
 		a.Artifacts = v.Artifacts
 	}
 	if e = p.check(a); e != nil {
-		return plan, nil, e
+		return plan, nil, Requirements{}, e
 	}
 	plan = model.Plan{API: model.API, Extension: p.Metadata.ID, Environment: env, Steps: a.Steps, Artifacts: a.Artifacts, Caches: p.Caches, Resources: p.Resources, Network: "none"}
 	if p.Permissions.RemoteNetwork {
@@ -360,6 +492,9 @@ func (p Package) Plan(root *os.Root, action string, inputs map[string]string, se
 	// Copy the plan so evaluating a second action cannot inherit substitutions.
 	var cp model.Plan
 	_ = json.Unmarshal(model.JSON(plan), &cp)
+	if err := resolveCacheKeys(cp.Caches, c.Requirements.Native); err != nil {
+		return plan, nil, Requirements{}, err
+	}
 	for i, s := range cp.Steps {
 		for j, arg := range s.Argv {
 			arg = strings.ReplaceAll(arg, "{{workspace}}", "/workspace")
@@ -367,10 +502,24 @@ func (p Package) Plan(root *os.Root, action string, inputs map[string]string, se
 				arg = strings.ReplaceAll(arg, "{{inputs."+k+"}}", x)
 			}
 			if strings.Contains(arg, "{{inputs.") {
-				return plan, nil, fmt.Errorf("unknown placeholder %q", arg)
+				return plan, nil, Requirements{}, fmt.Errorf("unknown placeholder %q", arg)
 			}
 			cp.Steps[i].Argv[j] = arg
 		}
 	}
-	return cp, append(p.Sync.Exclude, v.Exclude...), cp.Validate()
+	return cp, append(slices.Clone(p.Sync.Exclude), v.Exclude...), *c.Requirements, cp.Validate()
+}
+
+func resolveCacheKeys(caches []model.Cache, native map[string]string) error {
+	for i, cache := range caches {
+		if strings.HasPrefix(cache.Key, "{{native.") {
+			id := strings.TrimSuffix(strings.TrimPrefix(cache.Key, "{{native."), "}}")
+			version, ok := native[id]
+			if !ok || version == "" || cache.Key != "{{native."+id+"}}" {
+				return fmt.Errorf("cache %q requires native dependency %q", cache.ID, id)
+			}
+			caches[i].Key = model.Key(id, version)
+		}
+	}
+	return nil
 }

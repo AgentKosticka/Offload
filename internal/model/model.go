@@ -8,13 +8,14 @@ import (
 	"fmt"
 	"github.com/bmatcuk/doublestar/v4"
 	"io/fs"
+	"offload.dev/offload/internal/toolchain"
 	"path"
 	"regexp"
 	"strings"
 	"time"
 )
 
-const Version = "1.0.0-beta.4"
+const Version = "1.0.0-beta.5"
 const CompatibilityVersion = "1.0.0"
 const API = "offload.dev/v1"
 const Protocol = 1
@@ -55,18 +56,22 @@ type Resources struct {
 	Timeout string `json:"timeout"`
 }
 type Environment struct {
-	Image string            `json:"image"`
-	Env   map[string]string `json:"env,omitempty"`
+	Arch     string            `json:"arch,omitempty"`
+	Provides map[string]string `json:"provides,omitempty"`
+	Image    string            `json:"image"`
+	Env      map[string]string `json:"env,omitempty"`
 }
 type Plan struct {
-	API         string      `json:"apiVersion" yaml:"apiVersion"`
-	Extension   string      `json:"extension,omitempty"`
-	Environment Environment `json:"environment"`
-	Steps       []Step      `json:"steps"`
-	Resources   Resources   `json:"resources"`
-	Network     string      `json:"network"`
-	Caches      []Cache     `json:"caches,omitempty"`
-	Artifacts   []Artifact  `json:"artifacts,omitempty"`
+	// Assigned only by the server after a successful compiler handshake.
+	ToolchainCaches map[string]string `json:"-" yaml:"-"`
+	API             string            `json:"apiVersion" yaml:"apiVersion"`
+	Extension       string            `json:"extension,omitempty"`
+	Environment     Environment       `json:"environment"`
+	Steps           []Step            `json:"steps"`
+	Resources       Resources         `json:"resources"`
+	Network         string            `json:"network"`
+	Caches          []Cache           `json:"caches,omitempty"`
+	Artifacts       []Artifact        `json:"artifacts,omitempty"`
 }
 
 func (p Plan) Validate() error {
@@ -118,15 +123,29 @@ func (f File) Valid() bool {
 	return e == nil && len(b) == 32
 }
 
+type CompilerMenu struct {
+	Download bool
+	Image    *toolchain.Identity
+	Cached   []toolchain.Identity
+}
+
 type Request struct {
-	Op            string
-	ID, Workspace string
-	Plan          Plan
-	Files         []File
-	PTY           bool   `json:",omitempty"`
-	Stdin         bool   `json:",omitempty"`
-	Term          string `json:",omitempty"`
-	Rows, Cols    uint16 `json:",omitempty"`
+	Sysroot            bool                          `json:",omitempty"`
+	RequireHostVersion bool                          `json:",omitempty"`
+	Provider           string                        `json:",omitempty"`
+	Toolchains         map[string]toolchain.Identity `json:",omitempty"`
+	ChooseCompiler     bool                          `json:",omitempty"`
+	PreferredCompiler  *toolchain.Identity           `json:",omitempty"`
+	CompilerProgress   bool                          `json:",omitempty"`
+	Compiler           *toolchain.Identity           `json:",omitempty"`
+	Op                 string
+	ID, Workspace      string
+	Plan               Plan
+	Files              []File
+	PTY                bool   `json:",omitempty"`
+	Stdin              bool   `json:",omitempty"`
+	Term               string `json:",omitempty"`
+	Rows, Cols         uint16 `json:",omitempty"`
 }
 type Job struct {
 	ID, Workspace, State string

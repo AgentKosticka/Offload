@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"github.com/creack/pty"
 	"io"
+	"maps"
 	"offload.dev/offload/internal/model"
+	"offload.dev/offload/internal/toolchain"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +24,8 @@ import (
 var safeTerm = regexp.MustCompile("^[a-zA-Z0-9_.+-]{1,64}$")
 
 type Docker struct{ Base string }
+
+func (Docker) Toolchains() map[string]toolchain.Provider { return toolchain.Builtins() }
 
 type drainingWriter struct {
 	w   io.Writer
@@ -73,6 +78,13 @@ func (d Docker) Cleanup(id string) error {
 }
 func (d Docker) Run(ctx context.Context, id, src string, p model.Plan, ioOpts RunIO) (int, error) {
 	a := []string{"run", "--rm", "--name", "offload-" + id, "--user=0:0", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512", "--network=" + p.Network, "--cpus=" + strconv.Itoa(p.Resources.CPUs), "--memory=" + strings.TrimSuffix(p.Resources.Memory, "GiB") + "g", "--mount", "type=bind,src=" + src + ",dst=/workspace"}
+	var bins []string
+	for _, id := range slices.Sorted(maps.Keys(p.ToolchainCaches)) {
+		root := "/opt/offload-" + id
+		src := filepath.Join(d.Base, "cache", p.ToolchainCaches[id], "sdk")
+		a = append(a, "--mount", "type=bind,src="+src+",dst="+root+",readonly")
+		bins = append(bins, root+"/bin")
+	}
 	for k, v := range p.Environment.Env {
 		a = append(a, "--env", k+"="+v)
 	}
@@ -97,6 +109,9 @@ func (d Docker) Run(ctx context.Context, id, src string, p model.Plan, ioOpts Ru
 			}
 		} else if ioOpts.Stdin && ioOpts.Attach != nil {
 			args = append(args, "-i")
+		}
+		if len(bins) > 0 {
+			s.Argv = append([]string{"/bin/sh", "-c", `export PATH="$1:$PATH"; shift; exec "$@"`, "offload-tools", strings.Join(bins, ":")}, s.Argv...)
 		}
 		args = append(args, "--workdir", filepath.Join("/workspace", s.Dir), "--entrypoint", s.Argv[0], p.Environment.Image)
 		cmd := exec.CommandContext(ctx, "docker", append(args, s.Argv[1:]...)...)
@@ -191,7 +206,7 @@ func (d Docker) Run(ctx context.Context, id, src string, p model.Plan, ioOpts Ru
 func (s *Server) Maintain() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.busy) > 0 {
+	if len(s.busy) > 0 || s.negotiating > 0 {
 		return
 	}
 	type item struct {

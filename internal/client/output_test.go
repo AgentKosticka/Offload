@@ -88,6 +88,10 @@ func TestSSHHelper(t *testing.T) {
 		}
 		dir.Close()
 		send(model.Event{Kind: "accepted", ID: "job1"})
+		if os.Getenv("TEST_SUCCESS") != "" {
+			send(model.Event{Kind: "done", ID: "job1", Code: 0})
+			os.Exit(0)
+		}
 		if os.Getenv("TEST_DETACH") != "" {
 			os.Exit(0)
 		}
@@ -327,7 +331,7 @@ func TestNonInteractiveApproval(t *testing.T) {
 func TestFetchSummary(t *testing.T) {
 	fakeServer(t)
 	code, out, diag, err := capture(t, "fetch", "job1", "--ui=rich")
-	if code != 0 || err != nil || out != "" || !strings.Contains(diag, "artifact  6 B") {
+	if code != 0 || err != nil || out != "" || !strings.Contains(diag, "artifact  6 bytes") {
 		t.Fatal(code, out, diag, err)
 	}
 	data, err := os.ReadFile("artifact")
@@ -393,6 +397,9 @@ func TestJSONStreamingAndPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer input.Close()
+	input.WriteString(`{"kind":"resize","rows":20,"cols":80}
+{"kind":"stdin","text":"no"}
+`)
 	input.WriteString("{\"kind\":\"prompt\",\"text\":\"yes\"}\n")
 	input.WriteString("{\"kind\":\"resize\",\"rows\":42,\"cols\":132}\n")
 	input.WriteString("{\"kind\":\"stdin\",\"text\":\"hello editor\\n\"}\n")

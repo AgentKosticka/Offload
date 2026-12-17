@@ -15,6 +15,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	"offload.dev/offload/internal/extensions"
 	"offload.dev/offload/internal/model"
+	"offload.dev/offload/internal/ui"
 )
 
 const catalogRepo = "AgentKosticka/offload-index"
@@ -61,7 +62,7 @@ func (o *options) publish(dir string) error {
 	}
 	tag := "v" + meta.Version
 	o.ui.Stop()
-	msg := fmt.Sprintf("Validated %s %s (%d bytes, SHA256 %s)", meta.ID, tag, len(archive), model.Hash(archive))
+	msg := fmt.Sprintf("Validated %s %s (%s, SHA256 %s)", meta.ID, tag, ui.ByteSize(int64(len(archive))), model.Hash(archive))
 	if o.ui.Rich {
 		o.ui.Success(msg)
 	} else {

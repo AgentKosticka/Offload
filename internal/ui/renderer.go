@@ -18,6 +18,7 @@ import (
 )
 
 type Options struct {
+	StreamProgress              bool
 	Mode                        string
 	JSON, Quiet, NonInteractive bool
 }

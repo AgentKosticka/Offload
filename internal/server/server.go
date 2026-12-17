@@ -13,6 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 	"net"
 	"offload.dev/offload/internal/model"
+	"offload.dev/offload/internal/toolchain"
 	"offload.dev/offload/internal/wire"
 	"offload.dev/offload/internal/workspace"
 	"os"
@@ -42,15 +43,19 @@ type Runner interface {
 }
 type Limits struct{ CPUs, Memory, Slots, Budget, Days, Logs int }
 type Server struct {
-	base   string
-	db     *sql.DB
-	limits Limits
-	runner Runner
-	mu     sync.Mutex
-	busy   map[string]bool
-	active map[string]context.CancelFunc
-	wakers map[string]chan struct{}
-	slots  chan struct{}
+	providers  map[string]toolchain.Provider
+	compilerMu sync.Mutex
+
+	negotiating int
+	base        string
+	db          *sql.DB
+	limits      Limits
+	runner      Runner
+	mu          sync.Mutex
+	busy        map[string]bool
+	active      map[string]context.CancelFunc
+	wakers      map[string]chan struct{}
+	slots       chan struct{}
 }
 
 type jobIO struct {
@@ -218,7 +223,13 @@ func Open(base string, l Limits, r Runner) (*Server, error) {
 	if _, e = db.Exec("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, workspace TEXT, state TEXT, created INTEGER, code INTEGER, error TEXT)"); e != nil {
 		return nil, e
 	}
-	s := &Server{base, db, l, r, sync.Mutex{}, map[string]bool{}, map[string]context.CancelFunc{}, map[string]chan struct{}{}, make(chan struct{}, l.Slots)}
+	s := &Server{base: base, db: db, limits: l, runner: r, busy: map[string]bool{}, active: map[string]context.CancelFunc{}, wakers: map[string]chan struct{}{}, slots: make(chan struct{}, l.Slots)}
+	s.providers = make(map[string]toolchain.Provider)
+	if runner, ok := r.(interface {
+		Toolchains() map[string]toolchain.Provider
+	}); ok {
+		s.providers = runner.Toolchains()
+	}
 	jobs, e := s.list("WHERE code<0")
 	if e != nil {
 		return nil, e
@@ -300,7 +311,7 @@ func remoteShell() string {
 	return shell
 }
 func (s *Server) handle(c *wire.Conn) error {
-	if e := c.Send(model.Event{Kind: "hello", Code: model.Protocol, Data: model.JSON(map[string]any{"delta": true, "pty": true, "stdin": true, "version": model.Version, "arch": runtime.GOARCH, "shell": remoteShell(), "limits": s.limits})}); e != nil {
+	if e := c.Send(model.Event{Kind: "hello", Code: model.Protocol, Data: model.JSON(map[string]any{"toolchains": s.providerIDs(), "gccChoice": s.providers["gcc"] != nil, "gccAcquisition": s.providers["gcc"] != nil, "gccNegotiation": s.providers["gcc"] != nil, "delta": true, "pty": true, "stdin": true, "version": model.Version, "arch": runtime.GOARCH, "shell": remoteShell(), "limits": s.limits})}); e != nil {
 		return e
 	}
 	var req model.Request
@@ -315,7 +326,12 @@ func (s *Server) handle(c *wire.Conn) error {
 	switch req.Op {
 	case "doctor":
 		data = "ready"
+	case "negotiate-gcc", "negotiate-toolchain":
+		return s.negotiateToolchains(c, req)
 	case "run":
+		if req.Compiler != nil || len(req.Toolchains) > 0 {
+			return errors.New("missing compiler negotiation")
+		}
 		return s.submit(c, req)
 	case "jobs":
 		data, e = s.list("")
@@ -434,6 +450,11 @@ func (s *Server) submit(c *wire.Conn, q model.Request) error {
 	s.active[id] = cancel
 	s.mu.Unlock()
 	accepted = true
+	for _, key := range q.Plan.ToolchainCaches {
+		if err := touchCompiler(s.compilerDir(key)); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+	}
 	ioState := &jobIO{pty: q.PTY, rows: q.Rows, cols: q.Cols}
 	go s.run(ctx, cancel, id, q, timeout, ioState)
 	if e = c.Send(model.Event{Kind: "accepted", ID: id}); e != nil {
@@ -716,7 +737,7 @@ func (s *Server) storage(op, id string) (any, error) {
 	if op == "workspace remove" && (!model.Name.MatchString(id) || s.busy[id]) {
 		return nil, errors.New("invalid or active workspace")
 	}
-	if op == "cache prune" && len(s.busy) != 0 {
+	if op == "cache prune" && (len(s.busy) != 0 || s.negotiating != 0) {
 		return nil, errors.New("jobs active")
 	}
 	for _, f := range ents {

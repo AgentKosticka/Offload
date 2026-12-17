@@ -31,13 +31,15 @@ type Config struct {
 	Trust                           map[string]string
 }
 type options struct {
-	ui             *ui.Renderer
-	promptErr      error
-	help           func() string
-	stdin          *bufio.Reader
-	allVersions    bool
-	setupName      string
-	dryRun, submit bool
+	ui                 *ui.Renderer
+	promptErr          error
+	reselectCompiler   bool
+	requireHostVersion bool
+	help               func() string
+	stdin              *bufio.Reader
+	allVersions        bool
+	setupName          string
+	dryRun, submit     bool
 	Config
 	dir, server, image, extension, outputDir, memory, timeout        string
 	cpus                                                             int
@@ -64,16 +66,26 @@ func (o *options) approve(s string) bool {
 	}
 	if o.ui.JSON {
 		o.ui.Event(model.Event{Kind: "prompt", Text: s})
-		line, err := o.stdinReader().ReadString('\n')
-		if err != nil && len(line) == 0 {
-			return false
+		for {
+			line, err := o.stdinReader().ReadString('\n')
+			if err != nil && len(line) == 0 {
+				return false
+			}
+			var ev model.Event
+			if json.Unmarshal([]byte(line), &ev) == nil {
+				switch ev.Kind {
+				case "resize", "stdin":
+					// PTY traffic can arrive while the editor is asking for consent.
+					continue
+				case "prompt":
+					line = ev.Text
+				default:
+					return false
+				}
+			}
+			ans := strings.TrimSpace(line)
+			return strings.EqualFold(ans, "yes") || strings.EqualFold(ans, "y")
 		}
-		var ev model.Event
-		if json.Unmarshal([]byte(line), &ev) == nil && ev.Kind == "prompt" {
-			line = ev.Text
-		}
-		ans := strings.TrimSpace(line)
-		return strings.EqualFold(ans, "yes") || strings.EqualFold(ans, "y")
 	}
 	if o.ui.Interactive {
 		var yes bool
@@ -524,6 +536,8 @@ func (o *options) run(args []string) (int, error) {
 	f.BoolVar(&o.yes, "yes", false, "accept displayed permissions")
 	f.BoolVar(&presentation.Quiet, "quiet", false, "suppress progress")
 	f.BoolVar(&presentation.JSON, "json", false, "JSON events")
+	f.BoolVar(&o.requireHostVersion, "require-host-version", false, "require the worker to use the exact client toolchain, without fallback")
+	f.BoolVar(&o.reselectCompiler, "reselect-compiler", false, "ignore saved compiler selection for this build")
 	f.BoolVar(&o.overwrite, "overwrite", false, "replace existing regular output files")
 	f.BoolVar(&o.dev, "dev", false, "link local extension")
 	f.BoolVar(&o.detach, "detach", false, "return on acceptance")
@@ -541,6 +555,7 @@ func (o *options) run(args []string) (int, error) {
 	})
 	resolveUI := func() (*ui.Renderer, error) {
 		opts := presentation
+		opts.StreamProgress = o.pty
 		if opts.Mode == "" && !o.local {
 			opts.Mode = os.Getenv("OFFLOAD_UI")
 		}
@@ -633,6 +648,8 @@ func (o *options) run(args []string) (int, error) {
 	}
 	if len(a) > 0 {
 		switch a[0] {
+		case "permissions":
+			return 0, o.permissions(a[1:])
 		case "setup", "server", "config", "extension", "init", "version":
 			return 0, o.admin(a)
 		}

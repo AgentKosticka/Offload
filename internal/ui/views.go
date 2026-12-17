@@ -12,7 +12,6 @@ import (
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/table"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/dustin/go-humanize"
 
 	"offload.dev/offload/internal/model"
 )
@@ -53,6 +52,7 @@ func (r *Renderer) Help(f *flag.FlagSet, topic string, commands [][]string, exam
 	commands = [][]string{
 		{"setup [user@host]", "Connect a server"},
 		{"server · config · doctor", "Manage connections and check the server"},
+		{"permissions", "List, revoke or reset project approvals"},
 		{"init · extension", "Configure a project or manage extensions"},
 		{"[plan] ACTION", "Preview or run an extension action"},
 		{"[plan] -- COMMAND [ARG…]", "Preview or run a command in a worker"},
@@ -280,7 +280,7 @@ func (r *Renderer) Plan(q model.Request) error {
 			if f.Link != "" {
 				path += " → " + line(f.Link)
 			}
-			fmt.Fprintf(&b, "\n  %s  %s", muted.Render(fmt.Sprintf("%9s", humanize.IBytes(uint64(f.Size)))), ansi.Hardwrap(path, wrapAt, true))
+			fmt.Fprintf(&b, "\n  %s  %s", muted.Render(fmt.Sprintf("%9s", ByteSize(f.Size))), ansi.Hardwrap(path, wrapAt, true))
 		}
 		return b.String()
 	})

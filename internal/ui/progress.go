@@ -83,11 +83,31 @@ func fileCount(count int) string {
 	return fmt.Sprintf("%d files", count)
 }
 
+// Phase reports build progress to editors and plain terminals as well as TTYs.
+func (r *Renderer) Phase(label string, total int64) func(int64) {
+	if r.JSON && !r.StreamProgress {
+		return nil
+	}
+	r.Stop()
+	if !r.terminal || r.JSON {
+		r.Event(model.Event{Kind: "progress", Text: label})
+		return nil
+	}
+	return r.Start(label, total)
+}
+
+func ByteSize(size int64) string {
+	if size < 1024 {
+		return fmt.Sprintf("%d bytes", size)
+	}
+	return fmt.Sprintf("%s [%d bytes]", humanize.IBytes(uint64(size)), size)
+}
+
 func (r *Renderer) transfer(count int, size int64) string {
 	if !r.Rich {
-		return fmt.Sprintf("%d files, %d bytes", count, size)
+		return fmt.Sprintf("%d files, %s", count, ByteSize(size))
 	}
-	return fileCount(count) + " · " + humanize.IBytes(uint64(size))
+	return fileCount(count) + " · " + ByteSize(size)
 }
 
 func (r *Renderer) Accepted(e model.Event, count int, size int64, elapsed time.Duration) {
@@ -134,7 +154,7 @@ func (r *Renderer) Downloaded(id string, files []model.File, size int64) {
 		return
 	}
 	for _, f := range files {
-		fmt.Fprintln(r.err, r.paint("    "+line(f.Path)+"  "+muted.Render(humanize.IBytes(uint64(f.Size)))))
+		fmt.Fprintln(r.err, r.paint("    "+line(f.Path)+"  "+muted.Render(ByteSize(f.Size))))
 	}
 }
 

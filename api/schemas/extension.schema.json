@@ -11,11 +11,19 @@
       "name":{"type":"string"},"version":{"type":"string"},"license":{"type":"string"},"description":{"type":"string"}
     }},
     "compatibility":{"type":"object","required":["core"],"properties":{"core":{"type":"string"}}},
+    "requires":{"type":"object","additionalProperties":{"type":"string"}},
     "environment":{"$ref":"#/$defs/env"},
     "environments":{"type":"object","additionalProperties":{"$ref":"#/$defs/env"}},
     "detect":{"type":"object","properties":{"files":{"$ref":"#/$defs/list"}}},
     "sync":{"type":"object","properties":{"exclude":{"$ref":"#/$defs/list"}}},
     "permissions":{"type":"object","properties":{"projectRead":{"$ref":"#/$defs/list"},"artifactWrite":{"$ref":"#/$defs/list"},"remoteNetwork":{"type":"boolean"}}},
+    "integration":{"type":"object","required":["script"],"properties":{
+      "toolchains":{"type":"object","additionalProperties":{"$ref":"#/$defs/toolchain"}},
+      "gcc":{"$ref":"#/$defs/toolchain","deprecated":true},
+      "script":{"type":"string"},"cache":{"type":"string"},
+      "append":{"type":"object","additionalProperties":{"type":"string"}},
+      "defaults":{"type":"object","additionalProperties":{"type":"string"}}
+    }},
     "plugin":{"const":"plugin.wasm"},
     "hooks":{"type":"array","items":{"enum":["detect","plan","resolve","artifacts","inputs","diagnostics"]}},
     "caches":{"type":"array","items":{"type":"object","required":["id","path"],"properties":{"id":{"type":"string"},"path":{"type":"string","pattern":"^/cache/[^/]+$"},"key":{"type":"string"}}}},
@@ -24,9 +32,13 @@
     "actions":{"type":"object","minProperties":1,"additionalProperties":{"$ref":"#/$defs/action"}}
   },
   "$defs":{
+    "toolchain":{"type":"object","required":["actions"],"additionalProperties":false,"properties":{
+        "sysroot":{"type":"boolean","default":false},"requireMatch":{"type":"boolean","default":false},"requireHostVersion":{"type":"boolean","default":false},"actions":{"$ref":"#/$defs/list"},"imageArchives":{"type":"object","additionalProperties":{"type":"string","pattern":"^[a-f0-9]{64}$"}},"archive":{"type":"string","pattern":"^[a-f0-9]{64}$"}
+      }},
     "list":{"type":"array","items":{"type":"string"}},
-    "env":{"type":"object","required":["image"],"properties":{"image":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}}}},
+    "env":{"type":"object","required":["image"],"properties":{"arch":{"type":"string"},"provides":{"type":"object","additionalProperties":{"type":"string"}},"image":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}}}},
     "action":{"type":"object","properties":{
+      "fresh":{"$ref":"#/$defs/list"},"clean":{"$ref":"#/$defs/list"},
       "steps":{"type":"array","items":{"type":"object","required":["argv"],"properties":{"argv":{"$ref":"#/$defs/list"},"name":{"type":"string"},"dir":{"type":"string"},"allowFailure":{"type":"boolean"}}}},
       "artifacts":{"type":"array","items":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string"}}}}
     }}

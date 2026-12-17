@@ -3,6 +3,7 @@ package client
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -27,6 +28,8 @@ type discoveredExtension struct {
 }
 
 type discovery struct {
+	Servers      []string              `json:"servers,omitempty"`
+	Default      string                `json:"defaultServer,omitempty"`
 	Version      int                   `json:"version"`
 	Capabilities []string              `json:"capabilities,omitempty"`
 	Commands     []discoveredCommand   `json:"commands"`
@@ -61,7 +64,7 @@ func commandInventory() []discoveredCommand {
 func (o *options) discover() error {
 	store := o.store()
 	d := discovery{
-		Version:      1,
+		Version: 1, Servers: slices.Sorted(maps.Keys(o.Servers)), Default: o.Default,
 		Capabilities: []string{"pty", "stdin", "json-input"},
 		Commands:     commandInventory(),
 		Installed:    append([]string{}, store.List()...),

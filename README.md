@@ -14,6 +14,14 @@ You can run arbitrary commands in a Docker image or install an extension that kn
 
 [Quick start](#quick-start) · [Clients and servers](#clients-and-servers) · [Manual installation](#manual-installation) · [Usage](#usage) · [Extensions](#extensions) · [Contributing](#contributing)
 
+## What’s new in beta 5
+
+The [VS Code extension](https://github.com/AgentKosticka/offload-vs-code/releases/latest) saves a remote worker per workspace folder. Use **Offload: Select Worker** or pass `--server NAME` to a CLI action. Use native CMake, Gradle or WPILib for local builds and simulation.
+
+Approved integrations can share compatible compilation results in both directions. [CMake](https://github.com/AgentKosticka/offload-cmake) uses ccache. [FRC](https://github.com/AgentKosticka/offload-frc) supports roboRIO and the WPILib 2027 Alpha 8 SystemCore template, including Linux Catch2 tests. A verified, unchanged build can return immediately without contacting the worker.
+
+For an existing installation, update the CLI first, run `offload server setup NAME` for each configured worker, then update the project extensions you use. Review the integration prompt before allowing changes to project files or downloading a matching compiler.
+
 ## Quick start
 
 Offload is in public beta. Both the client and server support Linux (amd64 and arm64). Your server needs a non-root account, SSH key access, systemd and cgroup v2. The client needs Bash, OpenSSH, curl, OpenSSL 3 and standard Linux utilities. Docker is only needed on the server.
@@ -117,7 +125,7 @@ Use these steps if you prefer to download and verify releases yourself, or if yo
 
 ### 1. Install the client
 
-Download the bundle for your **client's** architecture from [v1.0.0-beta.4](https://github.com/AgentKosticka/Offload/releases/tag/v1.0.0-beta.4): `offload-amd64.tar.gz` (x86-64) or `offload-arm64.tar.gz` (ARM64). Both bundles include the server binaries for both architectures.
+Download the bundle for your **client's** architecture from [v1.0.0-beta.5](https://github.com/AgentKosticka/Offload/releases/tag/v1.0.0-beta.5): `offload-amd64.tar.gz` (x86-64) or `offload-arm64.tar.gz` (ARM64). Both bundles include the server binaries for both architectures.
 
 Download `SHA256SUMS` and `SHA256SUMS.sig` from the same release. Verify them before extracting the archive, following [Verify a release](docs/operations.md#verify-a-release). The verification key is in [api/publisher.pub](api/publisher.pub); obtain it from a trusted checkout.
 
@@ -171,7 +179,7 @@ offload doctor
 For a fresh deployment, you can also skip `offload server setup` and build the controller yourself. On the client, get the deployment files from the same release as your verified binaries:
 
 ```sh
-git clone --branch v1.0.0-beta.4 --depth 1 https://github.com/AgentKosticka/Offload.git
+git clone --branch v1.0.0-beta.5 --depth 1 https://github.com/AgentKosticka/Offload.git
 ssh user@host 'umask 077; mkdir -p ~/offload ~/.local/share/offload; uname -m'
 scp Offload/deploy/docker/{Dockerfile,compose.yaml} user@host:offload/
 # For an aarch64 server, use offloadd-linux-arm64 instead.
@@ -258,6 +266,21 @@ offload fetch JOB_ID --output-dir downloads
 Offload does not silently fall back to local execution if the connection fails. Check `offload jobs` before retrying a disconnected job. Use `offload --local -- COMMAND` only when you want to run the command locally.
 
 Run `offload --help` for global options or `offload extension --help` for extension commands and arguments. See the [client reference](docs/operations.md#client-reference).
+
+## Project permissions
+
+Run these commands from the project root. They work offline and affect only this checkout on this client.
+
+```sh
+offload permissions list
+offload permissions revoke frc
+offload permissions revoke offload.yaml
+offload permissions reset
+```
+
+Revoke one integration by name or full ID, or revoke trust in the project configuration. Reset removes all project approvals. Both actions ask for confirmation. In VS Code, choose **Offload: Manage Permissions**.
+
+Offload removes setup lines it added and unchanged scripts it installed. It keeps existing preferences, modified scripts and ambiguous changes. Review warnings for hooks that may still run in native builds. Older approvals lack an edit history, so Offload can remove a matching extension hook and script but leaves cache preferences alone. The next build that needs approval will ask again. Revocation leaves extensions, cached data and previously transferred files in place.
 
 ## Extensions
 

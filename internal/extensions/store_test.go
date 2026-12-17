@@ -94,3 +94,32 @@ func TestPolicy(t *testing.T) {
 		t.Fatal("archive traversal")
 	}
 }
+
+func TestIntegrationPackage(t *testing.T) {
+	files := map[string][]byte{"LICENSE": []byte("MIT"), "integration": []byte("native hook")}
+	parse := func(spec string) (Package, error) {
+		files["offload-extension.yaml"] = []byte(manifest + "integration: " + spec + "\n")
+		return Parse(files, false)
+	}
+	p, err := parse("{script: gradle/hook.gradle, cache: .gradle/exchange}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := Pack(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpacked, err := Unpack(archive)
+	if err != nil || !bytes.Equal(unpacked.Files["integration"], files["integration"]) {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"{script: ../outside}", "{script: .git/config}", "{script: hook, cache: .ssh}", "{script: hook, append: {hook: x}}", "{script: hook, defaults: {props: x}}"} {
+		if _, err = parse(bad); err == nil {
+			t.Fatal(bad)
+		}
+	}
+	delete(files, "integration")
+	if _, err = parse("{script: hook}"); err == nil {
+		t.Fatal("missing integration")
+	}
+}

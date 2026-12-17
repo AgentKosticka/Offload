@@ -56,7 +56,8 @@ func Scan(r *os.Root, excludes []string, localCache string) ([]model.File, error
 			return e
 		}
 		if p != "." {
-			skip := Sensitive(p)
+			// A killed client may leave an uncommitted artifact staging tree.
+			skip := Sensitive(p) || strings.HasPrefix(p, ".offload-download-") || strings.HasPrefix(p, ".offload-edit-")
 			s := p
 			if d.IsDir() {
 				s += "/"

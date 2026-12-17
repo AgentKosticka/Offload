@@ -9,6 +9,7 @@ import (
 	"go.yaml.in/yaml/v3"
 	"offload.dev/offload/internal/extensions"
 	"offload.dev/offload/internal/model"
+	"offload.dev/offload/internal/ui"
 	"offload.dev/offload/internal/workspace"
 	"os"
 	"os/signal"
@@ -37,9 +38,10 @@ func openProject() (*os.Root, error) {
 }
 
 type projectConfig struct {
-	Image, Extension string
-	Inputs           map[string]string
-	Exclude          []string
+	RequireHostVersion bool `yaml:"requireHostVersion"`
+	Image, Extension   string
+	Inputs             map[string]string
+	Exclude            []string
 }
 
 // Keep reading project metadata separate from approving and applying it.
@@ -66,7 +68,7 @@ func (o *options) project(root *os.Root) error {
 		return e
 	}
 	if o.Trust[root.Name()] != model.Hash(b) {
-		if !o.approve("Trust project configuration " + root.Name() + "?\n" + string(b)) {
+		if !o.approve("Trust project configuration " + root.Name() + "?\nApproval lasts until this file changes. Revoke with offload permissions revoke offload.yaml or Offload: Manage Permissions in VS Code.\n\n" + string(b)) {
 			return errors.New("project not trusted")
 		}
 		o.Trust[root.Name()] = model.Hash(b)
@@ -80,6 +82,7 @@ func (o *options) project(root *os.Root) error {
 	if o.extension == "" {
 		o.extension = cfg.Extension
 	}
+	o.requireHostVersion = o.requireHostVersion || cfg.RequireHostVersion
 	o.excludes = cfg.Exclude
 	for k, v := range cfg.Inputs {
 		if _, set := o.inputs[k]; !set {
@@ -110,22 +113,35 @@ func (o *options) execute(a, raw []string) (int, error) {
 				req.ID = a[0]
 			}
 			if req.Op == "fetch" {
-				return 0, o.fetch(req.ID)
+				return 0, o.fetch(req.ID, nil)
 			}
 		}
 	}
 	var s *session
 	var e error
 	var caps json.RawMessage
-	if !preview {
-		o.ui.Start("Connecting to "+o.server, 0)
+	connect := func() error {
+		if req.Op == "run" {
+			o.ui.Phase("Connecting to "+o.server, 0)
+		} else {
+			o.ui.Start("Connecting to "+o.server, 0)
+		}
+		defer o.ui.Stop()
 		s, e = o.connectContext(context.Background(), os.Stderr, req.Op == "run" && !o.detach)
-		o.ui.Stop()
-		if e != nil {
+		if e == nil {
+			caps = s.hello.Data
+		}
+		return e
+	}
+	defer func() {
+		if s != nil {
+			s.close()
+		}
+	}()
+	if !preview && (req.Op != "run" || len(raw) > 0) {
+		if e = connect(); e != nil {
 			return 125, e
 		}
-		defer s.close()
-		caps = s.hello.Data
 		if req.Op == "logs" {
 			o.ui.Header("Logs · " + req.ID)
 		}
@@ -134,6 +150,13 @@ func (o *options) execute(a, raw []string) (int, error) {
 		}
 	}
 	var plugin extensions.Package
+	var statePath, key string
+	var previous receipt
+	var cleanPaths []string
+	var lifecycle extensions.Action
+	var tools []*toolChoice
+	var requirements extensions.Requirements
+	managed := !preview && !o.detach && !o.noFetch && o.outputDir == "." && len(o.outputs) == 0
 	var root *os.Root
 	var start = time.Now()
 	if req.Op == "run" {
@@ -161,53 +184,122 @@ func (o *options) execute(a, raw []string) (int, error) {
 				return 2, e
 			}
 			plugin = ext
-			p, exclude, e = ext.Plan(root, a[0], o.inputs, caps)
-			if e != nil {
-				return 2, e
+			lifecycle = ext.Actions[a[0]]
+			if managed {
+				pathFor := func(action string) string {
+					return o.dir + "/receipts/" + model.Key(root.Name(), ext.Metadata.ID, action)
+				}
+				for _, target := range lifecycle.Clean {
+					cleanPaths = append(cleanPaths, pathFor(target))
+				}
+				if len(lifecycle.Fresh) > 0 {
+					statePath = pathFor(a[0])
+					previous = readReceipt(statePath)
+					if previous.Key != "" && !o.overwrite && !o.reselectCompiler {
+						caps = previous.Caps
+					}
+				}
 			}
 		} else {
 			return 2, errors.New("provide a single action or -- COMMAND")
 		}
-		if p.Extension != "" {
-			if x := o.Bindings[o.server+"/"+p.Extension]; x != "" {
-				p.Environment.Image = x
+		// Replay planning with the last successful handshake for a local check.
+		// A miss must always replan with live worker capabilities.
+		for {
+			if plugin.Metadata.ID != "" {
+				if !preview && s == nil && len(caps) == 0 {
+					if e = connect(); e != nil {
+						return 125, e
+					}
+				}
+				p, exclude, requirements, e = plugin.Discover(root, a[0], o.inputs, caps)
+				if e != nil {
+					if !preview && s == nil {
+						caps = nil
+						continue
+					}
+					return 2, e
+				}
 			}
-			if o.image != "" {
-				p.Environment.Image = o.image
+			selectedImage := p.Environment.Image
+			o.applyOverrides(&p)
+			if p.Environment.Image != selectedImage && (len(plugin.Requires) > 0 || len(requirements.Runtime) > 0 || len(p.Environment.Provides) > 0 || p.Environment.Arch != "") {
+				return 2, errors.New("image override would bypass declared worker capabilities")
 			}
-		}
-		if o.network {
-			p.Network = "bridge"
-		}
-		if o.cpus > 0 {
-			p.Resources.CPUs = o.cpus
-		}
-		if o.memory != "" {
-			p.Resources.Memory = o.memory
-		}
-		if o.timeout != "" {
-			p.Resources.Timeout = o.timeout
-		}
-		for _, x := range o.outputs {
-			from, to, ok := strings.Cut(x, "=")
-			if !ok {
-				to = from
+			if e = p.Validate(); e != nil {
+				return 2, e
 			}
-			p.Artifacts = append(p.Artifacts, model.Artifact{From: from, To: to})
-		}
-		if e = p.Validate(); e != nil {
-			return 2, e
-		}
-		req.Plan = p
-		req.Workspace = model.Key(root.Name(), p.Extension, p.Environment.Image)
-		o.ui.Start("Scanning workspace", 0)
-		req.Files, e = workspace.Scan(root, append(exclude, o.excludes...), o.dir+"/inventory/"+req.Workspace)
-		o.ui.Stop()
-		if e != nil {
-			return 125, e
-		}
-		if preview {
-			return 0, o.ui.Plan(req)
+			req.Plan = p
+			req.Workspace = model.Key(root.Name(), p.Extension, p.Environment.Image)
+			if spec := plugin.Integration; spec != nil || len(lifecycle.Fresh) > 0 || len(lifecycle.Clean) > 0 {
+				// Keep native build history private to this client, even when two
+				// machines have checkouts with identical absolute paths.
+				namespace, err := clientNamespace(o.dir)
+				if err != nil {
+					return 125, err
+				}
+				req.Workspace = model.Key(namespace, req.Workspace)
+				if spec != nil && !preview && (statePath != "" || len(requirements.Toolchains) > 0) {
+					if e = o.integrate(root, plugin); e != nil {
+						return 125, e
+					}
+				}
+				if !preview && (tools == nil || s != nil) {
+					tools, e = o.inspectTools(root.Name(), requirements)
+					if e != nil {
+						return 125, e
+					}
+				}
+				if spec != nil && spec.Cache != "" {
+					exclude = append(exclude, "/"+spec.Cache+"/")
+				}
+			}
+			if !preview {
+				o.ui.Phase("Checking workspace for changes", 0)
+			}
+			req.Files, e = workspace.Scan(root, append(exclude, o.excludes...), o.dir+"/inventory/"+req.Workspace)
+			o.ui.Stop()
+			if e != nil {
+				return 125, e
+			}
+			if preview {
+				return 0, o.ui.Plan(req)
+			}
+			if e = o.resolveTools(s, &req, tools); e != nil {
+				return 125, e
+			}
+			if statePath == "" {
+				break
+			}
+			key = model.Hash(model.JSON([]any{
+				o.server, o.Servers[o.server], a[0], req.Workspace, p, req.Files, o.inputs, requirements, req.Toolchains,
+				model.Hash(plugin.Files["offload-extension.yaml"]),
+				model.Hash(plugin.Files[plugin.Plugin]), model.Hash(plugin.Files["integration"]),
+			}))
+			if !o.overwrite && !o.reselectCompiler && previous.fresh(root, key, lifecycle.Fresh) {
+				if o.ui.JSON {
+					o.ui.Event(model.Event{Kind: "fresh", Text: "Codebase up to date (" + a[0] + " UP-TO-DATE)"})
+				} else if !o.ui.Quiet {
+					fmt.Println("Codebase up to date (" + a[0] + " UP-TO-DATE)")
+				}
+				return 0, nil
+			}
+			if s == nil {
+				caps = nil
+				continue
+			}
+			if spec := plugin.Integration; spec != nil && spec.Cache != "" {
+				entries, err := seeds(root, spec.Cache, previous.Files)
+				if err != nil {
+					return 125, err
+				}
+				req.Files = append(req.Files, entries...)
+			}
+			previous.Key = ""
+			if e = workspace.Atomic(statePath, model.JSON(previous)); e != nil {
+				return 125, e
+			}
+			break
 		}
 		var serverCaps struct {
 			PTY, Stdin bool
@@ -241,7 +333,7 @@ func (o *options) execute(a, raw []string) (int, error) {
 			action = a[0]
 		}
 		o.ui.Run(o.server, action, req)
-		o.ui.Start("Synchronizing workspace", 0)
+		o.ui.Phase("Synchronizing workspace", 0)
 	}
 	if e = s.Send(req); e != nil {
 		return 125, e
@@ -299,11 +391,11 @@ func (o *options) execute(a, raw []string) (int, error) {
 				bytes += f.Size
 			}
 			syncCount = len(ev.Files)
-			s.Progress = o.ui.Start("Uploading workspace", bytes)
+			s.Progress = o.ui.Phase("Uploading workspace · "+ui.ByteSize(bytes), bytes)
 			if e = s.Upload(root, ev.Files); e != nil {
 				return 125, e
 			}
-			o.ui.Start("Applying workspace", 0)
+			o.ui.Phase("Applying workspace", 0)
 		case "accepted":
 			if o.detach {
 				o.ui.Accepted(ev, syncCount, bytes, time.Since(start))
@@ -381,14 +473,61 @@ func (o *options) execute(a, raw []string) (int, error) {
 			}
 			o.ui.Finish(ev, time.Since(start), req.Op == "logs")
 			if req.Op == "run" && ev.Code == 0 && !o.noFetch && len(req.Plan.Artifacts) > 0 {
-				if e = o.fetch(id); e != nil {
+				var files []model.File
+				if e = o.fetch(id, &files); e != nil {
 					return 125, e
+				}
+				if statePath != "" {
+					next := receipt{Key: key, Files: files, Caps: caps}
+					if !next.fresh(root, key, lifecycle.Fresh) {
+						return 125, errors.New("missing or invalid required build outputs")
+					}
+					if e = previous.publish(root, statePath, next, o.dir); e != nil {
+						return 125, e
+					}
+				}
+			}
+			if ev.Code == 0 {
+				for _, path := range cleanPaths {
+					if e = readReceipt(path).publish(root, path, receipt{}, o.dir); e != nil {
+						return 125, e
+					}
 				}
 			}
 			return ev.Code, nil
 		default:
 			o.ui.Event(ev)
 		}
+	}
+}
+
+func (o *options) applyOverrides(p *model.Plan) {
+	if p.Extension != "" {
+		if x := o.Bindings[o.server+"/"+p.Extension]; x != "" {
+			p.Environment.Image = x
+		}
+		if o.image != "" {
+			p.Environment.Image = o.image
+		}
+	}
+	if o.network {
+		p.Network = "bridge"
+	}
+	if o.cpus > 0 {
+		p.Resources.CPUs = o.cpus
+	}
+	if o.memory != "" {
+		p.Resources.Memory = o.memory
+	}
+	if o.timeout != "" {
+		p.Resources.Timeout = o.timeout
+	}
+	for _, x := range o.outputs {
+		from, to, ok := strings.Cut(x, "=")
+		if !ok {
+			to = from
+		}
+		p.Artifacts = append(p.Artifacts, model.Artifact{From: from, To: to})
 	}
 }
 
@@ -495,8 +634,8 @@ func (o *options) streamJSONInput(s *session, done <-chan struct{}) {
 		}
 	}
 }
-func (o *options) fetch(id string) error {
-	o.ui.Start("Checking artifacts", 0)
+func (o *options) fetch(id string, outputs *[]model.File) error {
+	o.ui.Phase("Checking artifacts", 0)
 	s, e := o.connect()
 	if e != nil {
 		return e
@@ -555,10 +694,23 @@ func (o *options) fetch(id string) error {
 	record := o.dir + "/downloads/" + model.Key(dir)
 	hashes := map[string]string{}
 	if b, err := os.ReadFile(record); err == nil {
-		_ = json.Unmarshal(b, &hashes)
+		if json.Unmarshal(b, &hashes) != nil || hashes == nil {
+			hashes = map[string]string{}
+		}
+	}
+	// Recover a verified download interrupted between individual renames.
+	var pending map[string]string
+	if b, err := os.ReadFile(record + ".pending"); err == nil && json.Unmarshal(b, &pending) == nil {
+		for path, hash := range pending {
+			if st, err := dst.Lstat(path); err == nil && st.Mode().IsRegular() {
+				if h, err := workspace.Digest(dst, path); err == nil && h == hash {
+					hashes[path] = hash
+				}
+			}
+		}
 	}
 	for _, f := range ev.Files {
-		if !f.Valid() || workspace.Sensitive(f.Path) {
+		if !f.Valid() || f.Link != "" || workspace.Sensitive(f.Path) {
 			return errors.New("unsafe artifact")
 		}
 		for d := filepath.Dir(f.Path); d != "."; d = filepath.Dir(d) {
@@ -591,9 +743,22 @@ func (o *options) fetch(id string) error {
 			return e
 		}
 	}
+	if outputs != nil {
+		*outputs = ev.Files
+	}
 	ev.Files = needed
-	s.Progress = o.ui.Start("Downloading artifacts", bytes)
+	s.Progress = o.ui.Phase("Downloading artifacts · "+ui.ByteSize(bytes), bytes)
 	if e = s.Receive(stage, ev.Files, false); e != nil {
+		return e
+	}
+	pending = map[string]string{}
+	for _, f := range ev.Files {
+		pending[f.Path] = f.Hash
+	}
+	if e = workspace.Atomic(record, model.JSON(hashes)); e != nil {
+		return e
+	}
+	if e = workspace.Atomic(record+".pending", model.JSON(pending)); e != nil {
 		return e
 	}
 	for _, f := range ev.Files {
@@ -611,6 +776,7 @@ func (o *options) fetch(id string) error {
 	if e = workspace.Atomic(record, model.JSON(hashes)); e != nil {
 		return e
 	}
+	_ = os.Remove(record + ".pending")
 	o.ui.Downloaded(id, ev.Files, bytes)
 	return nil
 }

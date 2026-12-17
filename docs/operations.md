@@ -20,6 +20,8 @@ Set limits in `~/offload/.env` and run `docker compose up -d` from that director
 
 Storage maintenance runs hourly when idle. Least recently used workspaces, job outputs and caches are eligible for removal under storage pressure. Docker images and layers are managed separately by the operator. Monitor free space. A busy worker can fill storage before the next cleanup.
 
+Downloaded GCC toolchains and exported SDK archives appear in `offload cache list` alongside build caches. Every version shares the same storage budget and idle expiry. Reuse refreshes its age. Cleanup skips active jobs and compiler negotiations. Pruning removes downloaded toolchains too. Compilers built into worker images are unaffected.
+
 Use `offload workspace list`, `offload workspace remove ID`, `offload cache list` and `offload cache prune`. Removal discards remote data. Preserve required outputs first. `docker compose down` stops the controller and leaves persistent files in place. Only stop after workers finish.
 
 ## Terminal and automation
@@ -68,7 +70,7 @@ Use `--non-interactive` with `--json` or `--ui=plain` even when an editor gives 
 ## Client reference
 
 - `server list`, `server default NAME` and `server remove NAME` manage local connection settings.
-- Configuration lives in `$XDG_CONFIG_HOME/offload` or `~/.config/offload`. Use `OFFLOAD_HOME` to isolate installations. Run `config show`, `config set image IMAGE` or `init --image IMAGE`. Optional `offload.yaml` accepts image, extension, inputs and exclude. Its content hash must be trusted again after changes. Command-line values take priority.
+- Configuration lives in `$XDG_CONFIG_HOME/offload` or `~/.config/offload`. Use `OFFLOAD_HOME` to isolate installations. Run `config show`, `config set image IMAGE` or `init --image IMAGE`. Optional `offload.yaml` accepts image, extension, inputs, exclude and `requireHostVersion`. Set `requireHostVersion: true` to forbid toolchain fallback, or use `offload build --require-host-version` for one run. Its content hash must be trusted again after changes. Command-line values take priority.
 - `--server`, `--image` and `--extension` override detection. `--input name=value` is repeatable. Use `--cpus 2 --memory 2GiB --timeout 15m` within server limits. Use `--network` to allow worker egress.
 - `--output path` or `--output 'pattern=dir/'` selects outputs. Patterns use doublestar syntax. A trailing destination slash preserves paths below the static source prefix. `--output-dir` sets the local destination. Changed local files require `--overwrite`. Successful jobs fetch outputs by default. `--no-fetch` leaves them on the host.
 - `--json` emits JSON events for executions. Non-UTF8 chunks use base64 in `bytes`. `--quiet` suppresses progress. `--quiet --detach` returns the accepted job ID. Use `logs ID` to replay and follow. Ctrl+C cancels the submitted foreground job. Exit 125 denotes infrastructure failure, 124 a timeout and 130 cancellation. Other process exit codes are passed through.

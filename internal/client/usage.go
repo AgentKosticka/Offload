@@ -18,6 +18,11 @@ type commandSpec struct {
 }
 
 var groups = map[string][]commandSpec{
+	"permissions": {
+		{"list", "Show approvals for this project", 0, 0},
+		{"revoke NAME", "Revoke an integration or offload.yaml trust", 1, 1},
+		{"reset", "Revoke all approvals for this project", 0, 0},
+	},
 	"extension": {
 		{"search [TEXT] [--all-versions]", "Compare latest verified and repository releases", 0, 1},
 		{"install [NAME[@VERSION|latest]]", "Install a verified or newest repository release", 0, 1},

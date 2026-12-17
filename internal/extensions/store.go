@@ -137,7 +137,7 @@ func (s Store) Select(root *os.Root, explicit, action string) (Package, error) {
 }
 func Directory(dir string, dev bool) (Package, error) {
 	files := map[string][]byte{}
-	for _, name := range []string{"offload-extension.yaml", "plugin.wasm", "LICENSE", "README.md"} {
+	for _, name := range []string{"offload-extension.yaml", "plugin.wasm", "integration", "LICENSE", "README.md"} {
 		path := filepath.Join(dir, name)
 		st, e := os.Lstat(path)
 		if os.IsNotExist(e) {
@@ -197,7 +197,7 @@ func Unpack(b []byte) (Package, error) {
 	left := int64(sizeLimit)
 	for _, f := range z.File {
 		switch f.Name {
-		case "offload-extension.yaml", "plugin.wasm", "LICENSE", "README.md", "checksums.json":
+		case "offload-extension.yaml", "plugin.wasm", "integration", "LICENSE", "README.md", "checksums.json":
 		default:
 			return Package{}, fmt.Errorf("unexpected package member %q", f.Name)
 		}

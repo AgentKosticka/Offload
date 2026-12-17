@@ -91,3 +91,11 @@ func TestMonitorKeepsSelection(t *testing.T) {
 		t.Fatal(m.cursor)
 	}
 }
+
+func TestByteSize(t *testing.T) {
+	for n, want := range map[int64]string{0: "0 bytes", 1023: "1023 bytes", 1536: "1.5 KiB [1536 bytes]", 2621440: "2.5 MiB [2621440 bytes]", 1610612736: "1.5 GiB [1610612736 bytes]"} {
+		if got := ByteSize(n); got != want {
+			t.Errorf("%d: %s", n, got)
+		}
+	}
+}
