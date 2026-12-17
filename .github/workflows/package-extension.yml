@@ -13,10 +13,10 @@ jobs:
   package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: extension
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: AgentKosticka/Offload
           ref: ${{ inputs.core_ref }}
